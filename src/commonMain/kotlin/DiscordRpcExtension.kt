@@ -24,6 +24,13 @@ private class DiscordBehaviorSettings(
     val disabledExtensions: SettingProperty<Set<String>>,
 )
 
+private class DiscordCustomButtonSettings(
+    val button1Label: SettingProperty<String>,
+    val button1Url: SettingProperty<String>,
+    val button2Label: SettingProperty<String>,
+    val button2Url: SettingProperty<String>,
+)
+
 @Extension("discordrpc")
 val discordrpc: ExtensionDefinition = createDiscordRpcExtension()
 
@@ -98,6 +105,8 @@ internal fun createDiscordRpcExtension(
                 ChoiceOption("play", "Play on Echo"),
                 ChoiceOption("artist", "Song Artist"),
                 ChoiceOption("album", "Album"),
+                ChoiceOption("custom_1", "Custom Button 1"),
+                ChoiceOption("custom_2", "Custom Button 2"),
                 ChoiceOption("try_echo", "Try Echo"),
             ),
             default = setOf("play", "try_echo"),
@@ -170,6 +179,43 @@ internal fun createDiscordRpcExtension(
         )
     }
 
+    val customButtons = settings.category("custom_buttons", "Custom Buttons") {
+        val button1Label by text(
+            key = "custom_button_1_label",
+            title = "Custom Button 1 Label",
+            default = "",
+            hint = "e.g. Last.fm",
+            summary = "Text shown on Custom Button 1 (max 32 characters).",
+        )
+        val button1Url by text(
+            key = "custom_button_1_url",
+            title = "Custom Button 1 URL",
+            default = "",
+            hint = "https://example.com",
+            summary = "http:// or https:// link opened when Custom Button 1 is clicked.",
+        )
+        val button2Label by text(
+            key = "custom_button_2_label",
+            title = "Custom Button 2 Label",
+            default = "",
+            hint = "e.g. GitHub",
+            summary = "Text shown on Custom Button 2 (max 32 characters).",
+        )
+        val button2Url by text(
+            key = "custom_button_2_url",
+            title = "Custom Button 2 URL",
+            default = "",
+            hint = "https://example.com",
+            summary = "http:// or https:// link opened when Custom Button 2 is clicked.",
+        )
+        DiscordCustomButtonSettings(
+            button1Label = button1Label,
+            button1Url = button1Url,
+            button2Label = button2Label,
+            button2Url = button2Url,
+        )
+    }
+
     fun currentPreferences(): DiscordRpcPreferences = DiscordRpcPreferences(
         activityType = ActivityType.fromKey(appearance.activityType.value),
         activityNameMode = appearance.activityName.value,
@@ -179,6 +225,14 @@ internal fun createDiscordRpcExtension(
         useMusicUrl = behavior.useMusicUrl.value,
         pauseBehavior = behavior.pauseBehavior.value,
         disabledExtensions = behavior.disabledExtensions.value,
+        customButton1 = CustomButtonConfig(
+            label = customButtons.button1Label.value,
+            url = customButtons.button1Url.value,
+        ),
+        customButton2 = CustomButtonConfig(
+            label = customButtons.button2Label.value,
+            url = customButtons.button2Url.value,
+        ),
     )
 
     suspend fun clearActivePresence() {
