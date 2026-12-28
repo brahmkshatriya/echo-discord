@@ -1,0 +1,48 @@
+name: Build Wasm Extension
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Wasmtime tests, validate, and package .ewasm
+        run: ./gradlew wasmWasiWasmtimeTest echoCheck echoPackage
+
+      - name: Upload .ewasm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echo-discord-ewasm
+          path: |
+            build/echo/*.ewasm
+            build/echo/manifest.json
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/echo/*.ewasm
+            build/echo/manifest.json
+          generate_release_notes: true

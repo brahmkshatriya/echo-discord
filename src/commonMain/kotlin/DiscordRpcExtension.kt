@@ -1,0 +1,320 @@
+package dev.brahmkshatriya.echo.extension.discord
+
+import dev.brahmkshatriya.echo.Extension
+import dev.brahmkshatriya.echo.dsl.ExtensionDefinition
+import dev.brahmkshatriya.echo.dsl.SettingProperty
+import dev.brahmkshatriya.echo.dsl.extension
+import dev.brahmkshatriya.echo.models.ChoiceOption
+import dev.brahmkshatriya.echo.models.TrackPlaybackDetails
+import dev.brahmkshatriya.echo.models.TrackerScope
+import dev.brahmkshatriya.echo.models.WebProfile
+import kotlin.time.Clock
+
+private class DiscordAppearanceSettings(
+    val activityType: SettingProperty<String>,
+    val activityName: SettingProperty<String>,
+    val statusDisplay: SettingProperty<String>,
+    val showEchoIcon: SettingProperty<Boolean>,
+    val selectedButtons: SettingProperty<Set<String>>,
+)
+
+private class DiscordBehaviorSettings(
+    val pauseBehavior: SettingProperty<String>,
+    val useMusicUrl: SettingProperty<Boolean>,
+    val disabledExtensions: SettingProperty<Set<String>>,
+)
+
+@Extension("discordrpc")
+val discordrpc: ExtensionDefinition = createDiscordRpcExtension()
+
+internal fun createDiscordRpcExtension(
+    nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+): ExtensionDefinition = extension {
+    val authManager = DiscordAuthManager(
+        http = http,
+        credentials = credentials,
+        events = events,
+        log = log,
+        nowMs = nowMs,
+    )
+    val imageUploader = ImageUploader(http = http, log = log, nowMs = nowMs)
+    val activityBuilder = DiscordActivityBuilder(
+        platformKind = info.platform,
+        extensions = extensions,
+        imageUploader = imageUploader,
+    )
+    val rpcClient = DiscordRpcClient(
+        http = http,
+        auth = authManager,
+        log = log,
+        nowMs = nowMs,
+    )
+
+    var latestDetails: TrackPlaybackDetails? = null
+    var latestIsPlaying = false
+    var dirty = false
+    var lastSyncedAtMs = 0L
+
+    val appearance = settings.category("looks", "Appearance") {
+        val typeSetting by choice(
+            key = "activity_type",
+            title = "Activity Type",
+            options = ActivityType.entries.map { ChoiceOption(it.key, it.label) },
+            default = ActivityType.Listening.key,
+            summary = "How the Discord activity header is displayed.",
+        )
+        val nameSetting by choice(
+            key = "activity_name",
+            title = "Activity Name",
+            options = listOf(
+                ChoiceOption("echo", DiscordActivityBuilder.APP_NAME),
+                ChoiceOption("extension", "Extension Name"),
+                ChoiceOption("context", "Album / Playlist Name"),
+                ChoiceOption("artist", "Artist Name"),
+            ),
+            default = "echo",
+            summary = "Title shown in \"Listening to [...]\".",
+        )
+        val statusSetting by choice(
+            key = "status_display_type",
+            title = "Status Display Type",
+            options = listOf(
+                ChoiceOption("activity", "Show Activity Name"),
+                ChoiceOption("artist", "Show Artist Name"),
+                ChoiceOption("track", "Show Track Name"),
+            ),
+            default = "artist",
+            summary = "Controls what Discord highlights in compact member lists.",
+        )
+        val echoIconSetting by switch(
+            key = "show_echo_icon",
+            title = "Show Echo Icon",
+            default = true,
+            summary = "Show small Echo play/pause badge on the artwork.",
+        )
+        val buttonsSetting by multiChoice(
+            key = "selected_buttons",
+            title = "RPC Buttons",
+            options = listOf(
+                ChoiceOption("play", "Play on Echo"),
+                ChoiceOption("artist", "Song Artist"),
+                ChoiceOption("album", "Album"),
+                ChoiceOption("try_echo", "Try Echo"),
+            ),
+            default = setOf("play", "try_echo"),
+            summary = "Buttons attached to your Discord status (Discord displays at most 2).",
+        )
+        DiscordAppearanceSettings(
+            activityType = typeSetting,
+            activityName = nameSetting,
+            statusDisplay = statusSetting,
+            showEchoIcon = echoIconSetting,
+            selectedButtons = buttonsSetting,
+        )
+    }
+
+    val behavior = settings.category("behavior", "Behavior") {
+        val pauseSetting by choice(
+            key = "pause_behavior",
+            title = "When Paused",
+            options = listOf(
+                ChoiceOption("show_paused", "Show paused badge"),
+                ChoiceOption("clear", "Clear presence immediately"),
+            ),
+            default = "show_paused",
+            summary = "Choose whether to keep a paused badge or clear Discord Rich Presence on pause.",
+        )
+        val musicUrlSetting by switch(
+            key = "use_music_url",
+            title = "Use Music URL instead of Echo Link",
+            default = false,
+            summary = "Prefer the track's external provider URL over echo.brahmkshatriya.dev links when available.",
+        )
+        val disabledSetting by extensionPicker(
+            key = "disabled_extensions",
+            title = "Disable for Extensions",
+            contentOnly = true,
+            summary = "Choose music extensions to hide from Discord Rich Presence.",
+        )
+
+        action(
+            key = "clear_presence",
+            title = "Clear Discord Presence",
+            summary = "Remove the active Echo status from Discord immediately.",
+        ) {
+            if (!authManager.isSignedIn) {
+                this@extension.messages.show("Not signed in to Discord")
+                return@action
+            }
+            val cleared = rpcClient.clearSession()
+            if (cleared) {
+                dirty = false
+                lastSyncedAtMs = 0L
+                this@extension.messages.show("Discord Rich Presence cleared")
+            } else {
+                dirty = true
+                this@extension.messages.show("Failed to clear Discord Rich Presence")
+            }
+        }
+
+        DiscordBehaviorSettings(
+            pauseBehavior = pauseSetting,
+            useMusicUrl = musicUrlSetting,
+            disabledExtensions = disabledSetting,
+        )
+    }
+
+    fun currentPreferences(): DiscordRpcPreferences = DiscordRpcPreferences(
+        activityType = ActivityType.fromKey(appearance.activityType.value),
+        activityNameMode = appearance.activityName.value,
+        statusDisplayType = appearance.statusDisplay.value,
+        showEchoIcon = appearance.showEchoIcon.value,
+        selectedButtons = appearance.selectedButtons.value,
+        useMusicUrl = behavior.useMusicUrl.value,
+        pauseBehavior = behavior.pauseBehavior.value,
+        disabledExtensions = behavior.disabledExtensions.value,
+    )
+
+    suspend fun clearActivePresence() {
+        if (rpcClient.activityToken == null) {
+            dirty = false
+            return
+        }
+        val cleared = rpcClient.clearSession()
+        dirty = !cleared
+        if (cleared) {
+            lastSyncedAtMs = 0L
+        }
+    }
+
+    suspend fun syncPresence(details: TrackPlaybackDetails?, isPlaying: Boolean) {
+        if (!authManager.isSignedIn) return
+        if (details == null) {
+            clearActivePresence()
+            return
+        }
+        val prefs = currentPreferences()
+        if (activityBuilder.isExtensionDisabled(details.extensionId, prefs)) {
+            clearActivePresence()
+            return
+        }
+        if (!isPlaying && prefs.pauseBehavior == "clear") {
+            clearActivePresence()
+            return
+        }
+        val now = nowMs()
+        val activity = activityBuilder.build(
+            details = details,
+            isPlaying = isPlaying,
+            nowMs = now,
+            prefs = prefs,
+        )
+        val ok = rpcClient.publishActivity(activity)
+        if (ok) {
+            dirty = false
+            lastSyncedAtMs = now
+        } else {
+            dirty = true
+        }
+    }
+
+    settings.onChange { _, _ ->
+        val current = latestDetails
+        if (current != null && authManager.isSignedIn) {
+            syncPresence(current, latestIsPlaying)
+        }
+    }
+
+    auth {
+        webLogin(
+            id = "discord_login",
+            label = "Sign in with Discord",
+            initialUrl = DiscordAuthManager.DISCORD_LOGIN_URL,
+        ) {
+            profile = WebProfile.Ephemeral
+            userScripts = listOf(DiscordAuthManager.TOKEN_CAPTURE_USER_SCRIPT)
+            awaitPostMessage = true
+            evaluateJsOnStop = DiscordAuthManager.TOKEN_READ_STOP_SCRIPT
+            onComplete { webResult ->
+                authManager.completeWebLogin(webResult) {
+                    rpcClient.clearSession()
+                    rpcClient.resetLocalSession(clearRateLimit = true)
+                    dirty = false
+                    lastSyncedAtMs = 0L
+                }
+            }
+        }
+
+        onAccountChanged { account ->
+            val previousId = authManager.currentAccount?.id
+            if (previousId != account?.id) {
+                rpcClient.clearSession()
+                rpcClient.resetLocalSession(clearRateLimit = account != null && previousId != null)
+                dirty = false
+                lastSyncedAtMs = 0L
+            }
+            authManager.onAccountChanged(account)
+            if (account != null && latestDetails != null) {
+                syncPresence(latestDetails, isPlaying = latestIsPlaying)
+            }
+        }
+    }
+
+    tracker {
+        scope = TrackerScope.AllExtensions
+
+        onTrackChanged { details ->
+            if (details == null) {
+                latestDetails = null
+                latestIsPlaying = false
+                syncPresence(null, isPlaying = false)
+                return@onTrackChanged
+            }
+            val sameTrack = latestDetails?.extensionId == details.extensionId &&
+                    latestDetails?.track?.id == details.track.id
+            latestDetails = details
+            if (!latestIsPlaying && sameTrack && !dirty) return@onTrackChanged
+            syncPresence(details, isPlaying = latestIsPlaying)
+        }
+
+        onPlayingChanged { details, isPlaying ->
+            if (details == null) {
+                latestDetails = null
+                latestIsPlaying = false
+                syncPresence(null, isPlaying = false)
+                return@onPlayingChanged
+            }
+            val samePausedState = !isPlaying &&
+                    !latestIsPlaying &&
+                    !dirty &&
+                    latestDetails?.extensionId == details.extensionId &&
+                    latestDetails?.track?.id == details.track.id
+            latestDetails = details
+            latestIsPlaying = isPlaying
+            if (samePausedState) return@onPlayingChanged
+            syncPresence(details, isPlaying = isPlaying)
+        }
+
+        onSeek { details ->
+            latestDetails = details
+            if (latestIsPlaying) {
+                syncPresence(details, isPlaying = true)
+            }
+        }
+
+        onProgress(intervalMs = DiscordRpcClient.PROGRESS_POLL_INTERVAL_MS) { details ->
+            latestDetails = details
+            if (!latestIsPlaying) return@onProgress
+            val shouldRetryDirty = dirty && rpcClient.canAttemptSyncNow()
+            val keepaliveDue = !dirty &&
+                    (lastSyncedAtMs == 0L || nowMs() - lastSyncedAtMs >= DiscordRpcClient.KEEPALIVE_INTERVAL_MS)
+            if (shouldRetryDirty || keepaliveDue) {
+                syncPresence(details, isPlaying = true)
+            }
+        }
+    }
+
+    onStop {
+        rpcClient.clearSession()
+    }
+}
