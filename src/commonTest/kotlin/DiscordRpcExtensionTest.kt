@@ -1351,17 +1351,23 @@ class DiscordRpcExtensionTest {
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            val customCategory = extension.settingsSchema
+            assertTrue(
+                extension.settingsSchema
+                    .filterIsInstance<SettingSchemaItem.Category>()
+                    .none { it.key == "custom_buttons" },
+            )
+            val appearanceCategory = extension.settingsSchema
                 .filterIsInstance<SettingSchemaItem.Category>()
-                .first { it.key == "custom_buttons" }
+                .first { it.key == "looks" }
             assertEquals(
                 listOf(
+                    "selected_buttons",
                     "custom_button_1_label",
                     "custom_button_1_url",
                     "custom_button_2_label",
                     "custom_button_2_url",
                 ),
-                customCategory.items.map { it.key },
+                appearanceCategory.items.map { it.key }.dropWhile { it != "selected_buttons" },
             )
 
             extension.notifyAccountChanged(Account(id = "40", name = "CustomBtnUser"))
