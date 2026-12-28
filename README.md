@@ -16,4 +16,4 @@ Echo Kotlin/Wasm tracker extension that pushes your currently playing track to D
 ./gradlew wasmWasiWasmtimeTest echoCheck echoPackage
 ```
 
-Packaged output: `build/echo/discordrpc-1.0.0.ewasm`
+Packaged output: `build/echo/discordrpc-<version>.ewasm`

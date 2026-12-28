@@ -684,7 +684,7 @@ internal class DiscordAuthManager(
         const val OAUTH_TOKEN_URL = "$DISCORD_API_V10/oauth2/token"
         const val USERS_ME_URL = "$DISCORD_API_V10/users/@me"
         const val AUTH_CREDENTIAL_NAME = "discord_oauth"
-        const val USER_AGENT = "EchoDiscordRPC/1.0.0 (+https://github.com/brahmkshatriya)"
+        const val USER_AGENT = "EchoDiscordRPC/1.0.1 (+https://github.com/brahmkshatriya/echo-discord)"
         const val WEB_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 
