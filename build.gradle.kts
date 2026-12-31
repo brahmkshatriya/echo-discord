@@ -1,5 +1,5 @@
 plugins {
-    id("dev.brahmkshatriya.echo.wasm") version "1.0.0"
+    id("dev.brahmkshatriya.echo.wasm") version "1.1.1"
 }
 
 echoExtensionRepo {
@@ -20,7 +20,6 @@ echoExtensionRepo {
         permissions {
             http("*")
             webView("discord.com", "*.discord.com")
-            credentials()
             extensions()
         }
     }

@@ -1,13 +1,11 @@
 package dev.brahmkshatriya.echo.extension.discord
 
-import dev.brahmkshatriya.echo.dsl.EchoCredentials
-import dev.brahmkshatriya.echo.dsl.EchoEventEmitter
+import dev.brahmkshatriya.echo.dsl.EchoAccounts
 import dev.brahmkshatriya.echo.dsl.EchoLogger
 import dev.brahmkshatriya.echo.models.Account
 import dev.brahmkshatriya.echo.models.AuthResult
 import dev.brahmkshatriya.echo.models.EchoError
 import dev.brahmkshatriya.echo.models.EchoException
-import dev.brahmkshatriya.echo.models.ExtensionEvent
 import dev.brahmkshatriya.echo.models.WebViewResult
 import dev.brahmkshatriya.echo.models.asException
 import dev.brahmkshatriya.echo.models.toImageSource
@@ -29,8 +27,7 @@ import kotlinx.serialization.json.Json
 
 internal class DiscordAuthManager(
     private val http: HttpClient,
-    private val credentials: EchoCredentials,
-    private val events: EchoEventEmitter,
+    private val accounts: EchoAccounts,
     private val log: EchoLogger,
     private val nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
@@ -58,9 +55,11 @@ internal class DiscordAuthManager(
         private set
 
     private var oauthRateLimitUntilMs: Long = 0L
+    private var reauthRequestedForAccountId: String? = null
 
     val isSignedIn: Boolean
-        get() = currentAccount != null && (!accessToken.isNullOrBlank() || !authToken.isNullOrBlank())
+        get() = currentAccount != null &&
+            (!accessToken.isNullOrBlank() || !refreshToken.isNullOrBlank() || !authToken.isNullOrBlank())
 
     suspend fun completeWebLogin(
         result: WebViewResult,
@@ -85,7 +84,7 @@ internal class DiscordAuthManager(
             onBeforeAccountReplace?.invoke()
         }
         val newExpiresAt = tokenResp.expiresIn?.takeIf { it > 0L }?.let { nowMs() + it * 1_000L }
-        saveTokens(
+        val sessionSecrets = applySessionInMemory(
             account = account,
             userAuthToken = rawAuthToken,
             access = newAccess,
@@ -93,47 +92,49 @@ internal class DiscordAuthManager(
             expiresAt = newExpiresAt,
         )
         oauthRateLimitUntilMs = 0L
-        return AuthResult(account)
+        reauthRequestedForAccountId = null
+        return AuthResult(account = account, secrets = sessionSecrets)
     }
 
-    suspend fun onAccountChanged(account: Account?) {
+    suspend fun onAccountChanged(account: Account?, secrets: Map<String, String> = emptyMap()) {
+        val previousId = currentAccount?.id
         currentAccount = account
         clearInMemoryTokens()
         oauthRateLimitUntilMs = 0L
-
-        if (account == null) {
-            safeRemoveCredential(AUTH_CREDENTIAL_NAME)
-            return
+        if (account == null || previousId != account.id) {
+            reauthRequestedForAccountId = null
         }
 
-        val storedAuth =
-            safeGetCredential(authTokenKey(account.id))?.trim()?.takeIf { it.isNotEmpty() }
-        val storedAccess =
-            safeGetCredential(accessTokenKey(account.id))?.trim()?.takeIf { it.isNotEmpty() }
-        val storedRefresh =
-            safeGetCredential(refreshTokenKey(account.id))?.trim()?.takeIf { it.isNotEmpty() }
-        val storedExpires = safeGetCredential(expiresAtKey(account.id))?.toLongOrNull()
+        if (account == null) return
 
+        val effectiveSecrets = secrets.ifEmpty { safeGetSecrets(account.id) }
         if (currentAccount?.id != account.id) return
 
-        authToken = storedAuth
-        accessToken = storedAccess
-        refreshToken = storedRefresh
-        expiresAtMs = storedExpires
-
-        if (storedAccess != null) {
-            bindBearerHeader(storedAccess)
+        authToken = effectiveSecrets[SECRET_AUTH_TOKEN]?.trim()?.takeIf { it.isNotEmpty() }
+        accessToken = effectiveSecrets[SECRET_ACCESS_TOKEN]?.trim()?.takeIf { it.isNotEmpty() }
+        refreshToken = effectiveSecrets[SECRET_REFRESH_TOKEN]?.trim()?.takeIf { it.isNotEmpty() }
+        expiresAtMs = effectiveSecrets[SECRET_EXPIRES_AT_MS]?.toLongOrNull()
+        if (isSignedIn) {
+            reauthRequestedForAccountId = null
         } else {
-            safeRemoveCredential(AUTH_CREDENTIAL_NAME)
+            handleSessionExpired(account.id)
         }
+    }
+
+    suspend fun requestReauthIfNeeded() {
+        val account = currentAccount ?: return
+        if (isSignedIn) return
+        handleSessionExpired(account.id, forceReauth = false)
     }
 
     suspend fun ensureFreshAccessToken(): String? {
         val current = accessToken
         val now = nowMs()
         if (current == null) {
-            if (!authToken.isNullOrBlank()) {
+            if (!refreshToken.isNullOrBlank() || !authToken.isNullOrBlank()) {
                 refreshAccessToken(failedToken = null)
+            } else {
+                currentAccount?.let { handleSessionExpired(it.id) }
             }
             return accessToken
         }
@@ -318,12 +319,12 @@ internal class DiscordAuthManager(
         refresh: String?,
         expiresAt: Long?,
     ): TokenAttemptStatus = try {
-        saveTokens(account, userAuthToken, access, refresh, expiresAt)
-        TokenAttemptStatus.Refreshed
+        val stillActive = saveTokens(account, userAuthToken, access, refresh, expiresAt)
+        if (stillActive) TokenAttemptStatus.Refreshed else TokenAttemptStatus.TransientFailure
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
-        log.warn("Failed saving refreshed Discord credentials: ${t.message}")
+        log.warn("Failed saving refreshed Discord secrets: ${t.message}")
         TokenAttemptStatus.TransientFailure
     }
 
@@ -558,65 +559,84 @@ internal class DiscordAuthManager(
         return value
     }
 
+    private fun buildSessionSecrets(
+        userAuthToken: String?,
+        access: String,
+        refresh: String?,
+        expiresAt: Long?,
+    ): Map<String, String> = buildMap {
+        if (!userAuthToken.isNullOrBlank()) put(SECRET_AUTH_TOKEN, userAuthToken)
+        put(SECRET_ACCESS_TOKEN, access)
+        if (refresh != null) put(SECRET_REFRESH_TOKEN, refresh)
+        if (expiresAt != null) put(SECRET_EXPIRES_AT_MS, expiresAt.toString())
+    }
+
+    private fun applySessionInMemory(
+        account: Account,
+        userAuthToken: String?,
+        access: String,
+        refresh: String?,
+        expiresAt: Long?,
+    ): Map<String, String> {
+        currentAccount = account
+        authToken = userAuthToken
+        accessToken = access
+        refreshToken = refresh
+        expiresAtMs = expiresAt
+        return buildSessionSecrets(userAuthToken, access, refresh, expiresAt)
+    }
+
     private suspend fun saveTokens(
         account: Account,
         userAuthToken: String?,
         access: String,
         refresh: String?,
         expiresAt: Long?,
-    ) {
+    ): Boolean {
+        val sessionSecrets = buildSessionSecrets(
+            userAuthToken = userAuthToken,
+            access = access,
+            refresh = refresh,
+            expiresAt = expiresAt,
+        )
+        accounts.putSecrets(sessionSecrets, account.id)
+        if (userAuthToken.isNullOrBlank()) safeRemoveSecret(SECRET_AUTH_TOKEN, account.id)
+        if (refresh == null) safeRemoveSecret(SECRET_REFRESH_TOKEN, account.id)
+        if (expiresAt == null) safeRemoveSecret(SECRET_EXPIRES_AT_MS, account.id)
+        if (currentAccount?.id != account.id) return false
         currentAccount = account
         authToken = userAuthToken
         accessToken = access
         refreshToken = refresh
         expiresAtMs = expiresAt
-
-        if (!userAuthToken.isNullOrBlank()) {
-            credentials.put(authTokenKey(account.id), userAuthToken)
-        } else {
-            safeRemoveCredential(authTokenKey(account.id))
-        }
-        credentials.put(accessTokenKey(account.id), access)
-        if (refresh != null) {
-            credentials.put(refreshTokenKey(account.id), refresh)
-        } else {
-            safeRemoveCredential(refreshTokenKey(account.id))
-        }
-        if (expiresAt != null) {
-            credentials.put(expiresAtKey(account.id), expiresAt.toString())
-        } else {
-            safeRemoveCredential(expiresAtKey(account.id))
-        }
-        bindBearerHeader(access)
+        reauthRequestedForAccountId = null
+        return true
     }
 
     private suspend fun clearDeadRefreshToken(accountId: String, rejectedToken: String) {
         if (currentAccount?.id == accountId && refreshToken == rejectedToken) {
             refreshToken = null
         }
-        safeRemoveCredential(refreshTokenKey(accountId))
+        safeRemoveSecret(SECRET_REFRESH_TOKEN, accountId)
     }
 
-    private suspend fun bindBearerHeader(access: String) {
-        credentials.bindHttpHeader(
-            name = AUTH_CREDENTIAL_NAME,
-            headerName = HttpHeaders.Authorization,
-            headerValue = "Bearer $access",
-            allowedHosts = listOf("discord.com"),
-        )
-    }
-
-    private suspend fun handleSessionExpired(accountId: String) {
-        clearInMemoryTokens()
+    suspend fun handleSessionExpired(accountId: String, forceReauth: Boolean = false) {
+        if (currentAccount?.id == accountId) {
+            clearInMemoryTokens()
+        }
         removeStoredTokens(accountId)
-        safeRemoveCredential(AUTH_CREDENTIAL_NAME)
-        events.emit(
-            ExtensionEvent.AuthStateChanged(
-                accountId = accountId,
-                requiresReauth = true,
+        if (!forceReauth && reauthRequestedForAccountId == accountId) return
+        reauthRequestedForAccountId = accountId
+        try {
+            accounts.requestReauth(
                 message = "Discord session expired. Please sign in again.",
-            ),
-        )
+                accountId = accountId,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            log.warn("Failed requesting Discord re-authentication: ${t.message}")
+        }
     }
 
     private fun clearInMemoryTokens() {
@@ -627,24 +647,24 @@ internal class DiscordAuthManager(
     }
 
     private suspend fun removeStoredTokens(accountId: String) {
-        safeRemoveCredential(authTokenKey(accountId))
-        safeRemoveCredential(accessTokenKey(accountId))
-        safeRemoveCredential(refreshTokenKey(accountId))
-        safeRemoveCredential(expiresAtKey(accountId))
+        safeRemoveSecret(SECRET_AUTH_TOKEN, accountId)
+        safeRemoveSecret(SECRET_ACCESS_TOKEN, accountId)
+        safeRemoveSecret(SECRET_REFRESH_TOKEN, accountId)
+        safeRemoveSecret(SECRET_EXPIRES_AT_MS, accountId)
     }
 
-    private suspend fun safeGetCredential(key: String): String? = try {
-        credentials.get(key)
+    private suspend fun safeGetSecrets(accountId: String): Map<String, String> = try {
+        accounts.getSecrets(accountId)
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
-        log.warn("Failed reading credential '$key': ${t.message}")
-        null
+        log.warn("Failed reading Discord account secrets: ${t.message}")
+        emptyMap()
     }
 
-    private suspend fun safeRemoveCredential(key: String) {
+    private suspend fun safeRemoveSecret(key: String, accountId: String) {
         try {
-            credentials.remove(key)
+            accounts.removeSecret(key, accountId)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -683,7 +703,10 @@ internal class DiscordAuthManager(
         const val OAUTH_AUTHORIZE_API_URL = "$DISCORD_API_V10/oauth2/authorize"
         const val OAUTH_TOKEN_URL = "$DISCORD_API_V10/oauth2/token"
         const val USERS_ME_URL = "$DISCORD_API_V10/users/@me"
-        const val AUTH_CREDENTIAL_NAME = "discord_oauth"
+        const val SECRET_AUTH_TOKEN = "auth_token"
+        const val SECRET_ACCESS_TOKEN = "access_token"
+        const val SECRET_REFRESH_TOKEN = "refresh_token"
+        const val SECRET_EXPIRES_AT_MS = "expires_at_ms"
         const val USER_AGENT = "EchoDiscordRPC/1.0.1 (+https://github.com/brahmkshatriya/echo-discord)"
         const val WEB_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
@@ -946,10 +969,5 @@ internal class DiscordAuthManager(
                     "state" to pkce.state,
                 ),
             )
-
-        private fun authTokenKey(accountId: String) = "discord:$accountId:auth_token"
-        private fun accessTokenKey(accountId: String) = "discord:$accountId:access_token"
-        private fun refreshTokenKey(accountId: String) = "discord:$accountId:refresh_token"
-        private fun expiresAtKey(accountId: String) = "discord:$accountId:expires_at_ms"
     }
 }

@@ -1,7 +1,6 @@
 package dev.brahmkshatriya.echo.extension.discord
 
 import dev.brahmkshatriya.echo.dsl.EchoLogger
-import dev.brahmkshatriya.echo.dsl.credential
 import io.ktor.client.HttpClient
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -15,10 +14,8 @@ import io.ktor.http.isSuccess
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.ceil
 import kotlin.time.Clock
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 
-@OptIn(ExperimentalSerializationApi::class)
 internal class DiscordRpcClient(
     private val http: HttpClient,
     private val auth: DiscordAuthManager,
@@ -59,17 +56,25 @@ internal class DiscordRpcClient(
 
         val accountIdBefore = auth.currentAccount?.id ?: return false
         val tokenBefore = auth.ensureFreshAccessToken() ?: return false
+        if (auth.currentAccount?.id != accountIdBefore) return false
         val body = json.encodeToString(HeadlessSessionDeleteRequest(token = active))
-        val response = executeDiscordPost(HEADLESS_SESSIONS_DELETE_URL, body) ?: return false
+        val response = executeDiscordPost(HEADLESS_SESSIONS_DELETE_URL, body, tokenBefore) ?: return false
 
         val finalResponse =
             if (response.status.value == 401 && auth.refreshAccessToken(tokenBefore)) {
                 if (auth.currentAccount?.id != accountIdBefore) return false
-                executeDiscordPost(HEADLESS_SESSIONS_DELETE_URL, body) ?: return false
+                val refreshed = auth.accessToken ?: return false
+                executeDiscordPost(HEADLESS_SESSIONS_DELETE_URL, body, refreshed) ?: return false
             } else {
                 response
             }
 
+        if ((finalResponse.status.value == 401 || finalResponse.status.value == 403) &&
+            auth.currentAccount?.id == accountIdBefore
+        ) {
+            auth.handleSessionExpired(accountIdBefore)
+            return false
+        }
         return handleDeleteResponse(finalResponse, active, accountIdBefore)
     }
 
@@ -115,7 +120,7 @@ internal class DiscordRpcClient(
             token = existingSessionToken,
         )
         val encoded = json.encodeToString(requestPayload)
-        val response = executeDiscordPost(HEADLESS_SESSIONS_URL, encoded) ?: return false
+        val response = executeDiscordPost(HEADLESS_SESSIONS_URL, encoded, tokenUsed) ?: return false
 
         return when (response.status.value) {
             in 200..299 -> handleSessionSuccess(response, accountIdBeforeCall)
@@ -126,6 +131,13 @@ internal class DiscordRpcClient(
                 tokenUsed = tokenUsed,
                 accountIdBeforeCall = accountIdBeforeCall,
             )
+
+            403 -> {
+                if (auth.currentAccount?.id == accountIdBeforeCall) {
+                    auth.handleSessionExpired(accountIdBeforeCall)
+                }
+                false
+            }
 
             429 -> {
                 if (auth.currentAccount?.id == accountIdBeforeCall) {
@@ -183,6 +195,9 @@ internal class DiscordRpcClient(
                 tokenUsed = refreshed,
             )
         }
+        if (!allowRefresh && auth.currentAccount?.id == accountIdBeforeCall) {
+            auth.handleSessionExpired(accountIdBeforeCall)
+        }
         log.warn("Discord headless-sessions returned 401 Unauthorized")
         return false
     }
@@ -214,9 +229,13 @@ internal class DiscordRpcClient(
         return false
     }
 
-    private suspend fun executeDiscordPost(url: String, jsonBody: String): HttpResponse? = try {
+    private suspend fun executeDiscordPost(
+        url: String,
+        jsonBody: String,
+        bearerToken: String,
+    ): HttpResponse? = try {
         http.post(url) {
-            credential(DiscordAuthManager.AUTH_CREDENTIAL_NAME)
+            header(HttpHeaders.Authorization, "Bearer $bearerToken")
             header(HttpHeaders.UserAgent, DiscordAuthManager.USER_AGENT)
             header(HttpHeaders.Accept, "application/json")
             setBody(TextContent(jsonBody, ContentType.Application.Json))

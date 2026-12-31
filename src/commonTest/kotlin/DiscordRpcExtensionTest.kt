@@ -6,12 +6,11 @@ import dev.brahmkshatriya.echo.models.AuthMethodSpec
 import dev.brahmkshatriya.echo.models.Capability
 import dev.brahmkshatriya.echo.models.EchoError
 import dev.brahmkshatriya.echo.models.EchoException
-import dev.brahmkshatriya.echo.models.ExtensionEvent
+import dev.brahmkshatriya.echo.models.FeedItem
 import dev.brahmkshatriya.echo.models.ImageSource
 import dev.brahmkshatriya.echo.models.PlatformKind
 import dev.brahmkshatriya.echo.models.PlaybackContext
 import dev.brahmkshatriya.echo.models.SettingSchemaItem
-import dev.brahmkshatriya.echo.models.StandardFeedItem
 import dev.brahmkshatriya.echo.models.Track
 import dev.brahmkshatriya.echo.models.TrackPlaybackDetails
 import dev.brahmkshatriya.echo.models.TrackerScope
@@ -50,7 +49,7 @@ class DiscordRpcExtensionTest {
     private val dummySibling = extension {
         home {
             feed {
-                page { _, _ -> emptyList<StandardFeedItem>().toFeedPage() }
+                page { _, _ -> emptyList<FeedItem>().toFeedPage() }
             }
         }
     }
@@ -67,7 +66,6 @@ class DiscordRpcExtensionTest {
         permissions {
             http("*")
             webView("discord.com", "*.discord.com")
-            credentials()
             extensions()
         }
         siblingExtension(id = "soundcloud", definition = dummySibling, name = "SoundCloud")
@@ -176,6 +174,7 @@ class DiscordRpcExtensionTest {
                     messages = listOf(sampleUserToken),
                 ),
             )
+            applyAuthResult(authResult)
             val account = authResult.accounts.single()
             assertEquals("42", account.id)
             assertEquals("echo_listener", account.name)
@@ -184,10 +183,10 @@ class DiscordRpcExtensionTest {
             assertEquals("https://cdn.discordapp.com/avatars/42/a_sparkle.gif?size=256", avatar.url)
 
             assertEquals(assertNotNull(capturedChallenge), PkceUtils.deriveS256Challenge(assertNotNull(exchangedVerifier)))
-            assertEquals(sampleUserToken, credentials.get("discord:42:auth_token"))
-            assertEquals("acc-1", credentials.get("discord:42:access_token"))
-            assertEquals("ref-1", credentials.get("discord:42:refresh_token"))
-            assertNotNull(credentials.get("discord:42:expires_at_ms"))
+            assertEquals(sampleUserToken, accounts.getSecret(DiscordAuthManager.SECRET_AUTH_TOKEN, "42"))
+            assertEquals("acc-1", accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "42"))
+            assertEquals("ref-1", accounts.getSecret(DiscordAuthManager.SECRET_REFRESH_TOKEN, "42"))
+            assertNotNull(accounts.getSecret(DiscordAuthManager.SECRET_EXPIRES_AT_MS, "42"))
 
             assertFailsWith<EchoException> {
                 extension.completeWebLogin(
@@ -276,31 +275,35 @@ class DiscordRpcExtensionTest {
         discordrpc.test(
             start = true,
             configure = {
-                credential("discord:11:auth_token", savedAuth)
-                credential("discord:11:access_token", "acc-11")
-                credential("discord:11:refresh_token", "ref-11")
-                credential("discord:11:expires_at_ms", "9999999999999")
+                account(
+                    account = account,
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_AUTH_TOKEN to savedAuth,
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-11",
+                        DiscordAuthManager.SECRET_REFRESH_TOKEN to "ref-11",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(account)
             extension.playingChanged(sampleDetails(), isPlaying = true)
             assertEquals(listOf("Bearer acc-11"), postedAuthHeaders)
 
-            // Enter Incognito: deletes active session and unbinds active bearer, keeping stored secrets intact.
-            extension.notifyAccountChanged(null)
+            // Enter Incognito: deletes active session and clears active in-memory tokens, keeping stored secrets intact.
+            accounts.select(null)
             assertEquals(listOf("Bearer acc-11" to "hs-incog-1"), deletedEntries)
-            assertEquals(savedAuth, credentials.get("discord:11:auth_token"))
-            assertEquals("acc-11", credentials.get("discord:11:access_token"))
-            assertEquals("ref-11", credentials.get("discord:11:refresh_token"))
-            assertEquals("9999999999999", credentials.get("discord:11:expires_at_ms"))
+            assertEquals(savedAuth, accounts.getSecret(DiscordAuthManager.SECRET_AUTH_TOKEN, "11"))
+            assertEquals("acc-11", accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "11"))
+            assertEquals("ref-11", accounts.getSecret(DiscordAuthManager.SECRET_REFRESH_TOKEN, "11"))
+            assertEquals("9999999999999", accounts.getSecret(DiscordAuthManager.SECRET_EXPIRES_AT_MS, "11"))
 
             // Playback updates during Incognito must not publish to Discord.
             extension.playingChanged(sampleDetails(trackId = "tr-2", trackTitle = "Private"), isPlaying = true)
             assertEquals(1, postedAuthHeaders.size)
 
-            // Exit Incognito: reloads stored credentials and restores Discord presence immediately.
-            extension.notifyAccountChanged(account)
+            // Exit Incognito: reloads stored secrets and restores Discord presence immediately.
+            accounts.select(account.id)
             assertEquals(listOf("Bearer acc-11", "Bearer acc-11"), postedAuthHeaders)
         }
     }
@@ -326,12 +329,16 @@ class DiscordRpcExtensionTest {
         discordrpc.test(
             start = true,
             configure = {
-                credential("discord:100:access_token", "acc-A")
-                credential("discord:100:expires_at_ms", "9999999999999")
+                account(
+                    account = Account(id = "100", name = "UserA"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-A",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(Account(id = "100", name = "UserA"))
             extension.playingChanged(sampleDetails(), isPlaying = true)
             assertEquals(listOf("POST:Bearer acc-A:null"), eventsLog)
 
@@ -349,14 +356,14 @@ class DiscordRpcExtensionTest {
                 eventsLog,
             )
 
-            // Host subsequently invokes onAccountChanged(accountB); no duplicate delete and publishes under B.
-            extension.notifyAccountChanged(accountB)
+            // Host subsequently applies AuthResult (persists B + invokes onAccountChanged); no duplicate delete and publishes under B.
+            applyAuthResult(authResult)
             assertEquals(
                 listOf("POST:Bearer acc-A:null", "DELETE:Bearer acc-A:hs-sw-1", "POST:Bearer acc-B:null"),
                 eventsLog,
             )
-            assertEquals("acc-A", credentials.get("discord:100:access_token"))
-            assertEquals("acc-B", credentials.get("discord:200:access_token"))
+            assertEquals("acc-A", accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "100"))
+            assertEquals("acc-B", accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "200"))
         }
     }
 
@@ -420,15 +427,19 @@ class DiscordRpcExtensionTest {
         discordrpc.test(
             start = true,
             configure = {
-                credential("discord:7:access_token", "acc-live")
-                credential("discord:7:refresh_token", "ref-live")
-                credential("discord:7:expires_at_ms", "9999999999999")
+                account(
+                    account = Account(id = "7", name = "Listener"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-live",
+                        DiscordAuthManager.SECRET_REFRESH_TOKEN to "ref-live",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 setting("activity_name", "extension")
                 setting("use_music_url", true)
                 configureDiscord(platformKind = PlatformKind.Android, httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(Account(id = "7", name = "Listener"))
             val details = sampleDetails()
             extension.playingChanged(details, isPlaying = true)
 
@@ -524,14 +535,18 @@ class DiscordRpcExtensionTest {
         discordrpc.test(
             start = true,
             configure = {
-                credential("discord:15:access_token", "acc-15")
-                credential("discord:15:expires_at_ms", "9999999999999")
+                account(
+                    account = Account(id = "15", name = "PauseUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-15",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 setting("pause_behavior", "show_paused")
                 setting("disabled_extensions", setOf("offline"))
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(Account(id = "15", name = "PauseUser"))
             val first = sampleDetails(trackId = "t1", trackTitle = "First Track")
             val second = sampleDetails(trackId = "t2", trackTitle = "Second Track")
             val hidden = sampleDetails(extensionId = "offline", trackId = "t3", trackTitle = "Hidden Track")
@@ -600,13 +615,16 @@ class DiscordRpcExtensionTest {
         discordrpc.test(
             start = true,
             configure = {
-                credential("discord:8:access_token", "acc-img")
-                credential("discord:8:expires_at_ms", "9999999999999")
+                account(
+                    account = Account(id = "8", name = "LocalUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-img",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(Account(id = "8", name = "LocalUser"))
-
             val bytesCover = ImageSource.Bytes(
                 byteArrayOf(9, 8, 7, 6),
                 mimeType = "image/png; param=1\r\nX-Injected: bad",
@@ -649,44 +667,59 @@ class DiscordRpcExtensionTest {
             ) { sessionAttempts++ }
         }
 
+        val refreshAccount = Account(id = "9", name = "RefreshUser")
         discordrpc.test(
             start = true,
             configure = {
-                credential("discord:9:auth_token", savedUserToken)
-                credential("discord:9:access_token", "stale-acc")
-                credential("discord:9:refresh_token", "old-ref")
-                credential("discord:9:expires_at_ms", "9999999999999")
+                account(
+                    account = refreshAccount,
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_AUTH_TOKEN to savedUserToken,
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "stale-acc",
+                        DiscordAuthManager.SECRET_REFRESH_TOKEN to "old-ref",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(Account(id = "9", name = "RefreshUser"))
             extension.playingChanged(sampleDetails(), isPlaying = true)
             assertEquals(2, sessionAttempts)
-            assertEquals("fresh-acc", credentials.get("discord:9:access_token"))
-            assertEquals("rotated-ref", credentials.get("discord:9:refresh_token"))
+            assertEquals("fresh-acc", accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "9"))
+            assertEquals("rotated-ref", accounts.getSecret(DiscordAuthManager.SECRET_REFRESH_TOKEN, "9"))
 
             refreshShouldFail = true
-            credentials.put("discord:9:access_token", "bad-acc")
-            credentials.put("discord:9:expires_at_ms", "1")
-            extension.notifyAccountChanged(Account(id = "9", name = "RefreshUser"))
+            accounts.putSecrets(
+                mapOf(
+                    DiscordAuthManager.SECRET_ACCESS_TOKEN to "bad-acc",
+                    DiscordAuthManager.SECRET_EXPIRES_AT_MS to "1",
+                ),
+                accountId = "9",
+            )
+            extension.notifyAccountChanged(refreshAccount, accounts.getSecrets("9"))
             extension.playingChanged(sampleDetails(), isPlaying = true)
-            assertEquals("reauth-acc", credentials.get("discord:9:access_token"))
-            assertEquals("reauth-ref", credentials.get("discord:9:refresh_token"))
-            assertEquals(savedUserToken, credentials.get("discord:9:auth_token"))
-            assertTrue(events.filterIsInstance<ExtensionEvent.AuthStateChanged>().isEmpty())
+            assertEquals("reauth-acc", accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "9"))
+            assertEquals("reauth-ref", accounts.getSecret(DiscordAuthManager.SECRET_REFRESH_TOKEN, "9"))
+            assertEquals(savedUserToken, accounts.getSecret(DiscordAuthManager.SECRET_AUTH_TOKEN, "9"))
+            assertTrue(accounts.snapshotReauthRequests().isEmpty())
 
             authTokenShouldFail = true
-            credentials.put("discord:9:access_token", "bad-acc-2")
-            credentials.put("discord:9:expires_at_ms", "1")
-            extension.notifyAccountChanged(Account(id = "9", name = "RefreshUser"))
+            accounts.putSecrets(
+                mapOf(
+                    DiscordAuthManager.SECRET_ACCESS_TOKEN to "bad-acc-2",
+                    DiscordAuthManager.SECRET_EXPIRES_AT_MS to "1",
+                ),
+                accountId = "9",
+            )
+            extension.notifyAccountChanged(refreshAccount, accounts.getSecrets("9"))
             extension.playingChanged(sampleDetails(), isPlaying = true)
 
-            val reauthEvent = events.filterIsInstance<ExtensionEvent.AuthStateChanged>().single()
-            assertTrue(reauthEvent.requiresReauth)
-            assertEquals("9", reauthEvent.accountId)
-            assertNull(credentials.get("discord:9:auth_token"))
-            assertNull(credentials.get("discord:9:access_token"))
-            assertNull(credentials.get("discord:9:refresh_token"))
+            val reauthRequest = accounts.snapshotReauthRequests().single()
+            assertEquals("9", reauthRequest.first)
+            assertNotNull(reauthRequest.second)
+            assertNull(accounts.getSecret(DiscordAuthManager.SECRET_AUTH_TOKEN, "9"))
+            assertNull(accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "9"))
+            assertNull(accounts.getSecret(DiscordAuthManager.SECRET_REFRESH_TOKEN, "9"))
         }
     }
 
@@ -758,31 +791,35 @@ class DiscordRpcExtensionTest {
         discordrpc.test(
             start = true,
             configure = {
-                credential("discord:12:auth_token", savedUserToken)
-                credential("discord:12:access_token", "expired-acc")
-                credential("discord:12:refresh_token", "dead-ref")
-                credential("discord:12:expires_at_ms", "1")
+                account(
+                    account = Account(id = "12", name = "DeadRefreshUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_AUTH_TOKEN to savedUserToken,
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "expired-acc",
+                        DiscordAuthManager.SECRET_REFRESH_TOKEN to "dead-ref",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "1",
+                    ),
+                )
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(Account(id = "12", name = "DeadRefreshUser"))
             extension.playingChanged(sampleDetails(), isPlaying = true)
 
             // Refresh token rejected -> cleared immediately even though authorize returned 503;
             // known-expired access token is not posted to headless-sessions (no double refresh).
             assertEquals(1, refreshGrantCalls)
             assertEquals(0, sessionPosts)
-            assertNull(credentials.get("discord:12:refresh_token"))
-            assertEquals(savedUserToken, credentials.get("discord:12:auth_token"))
-            assertTrue(events.filterIsInstance<ExtensionEvent.AuthStateChanged>().isEmpty())
+            assertNull(accounts.getSecret(DiscordAuthManager.SECRET_REFRESH_TOKEN, "12"))
+            assertEquals(savedUserToken, accounts.getSecret(DiscordAuthManager.SECRET_AUTH_TOKEN, "12"))
+            assertTrue(accounts.snapshotReauthRequests().isEmpty())
 
             // Recovery skips dead refresh_token completely and re-authorizes cleanly.
             authorizeStatus = 200
             extension.playingChanged(sampleDetails(), isPlaying = true)
             assertEquals(1, refreshGrantCalls)
             assertEquals(1, sessionPosts)
-            assertEquals("recovered-acc", credentials.get("discord:12:access_token"))
-            assertEquals("recovered-ref", credentials.get("discord:12:refresh_token"))
+            assertEquals("recovered-acc", accounts.getSecret(DiscordAuthManager.SECRET_ACCESS_TOKEN, "12"))
+            assertEquals("recovered-ref", accounts.getSecret(DiscordAuthManager.SECRET_REFRESH_TOKEN, "12"))
         }
     }
 
@@ -940,8 +977,13 @@ class DiscordRpcExtensionTest {
         createDiscordRpcExtension(nowMs = { fakeNowMs }).test(
             start = true,
             configure = {
-                credential("discord:10:access_token", "acc-10")
-                credential("discord:10:expires_at_ms", "9999999999999")
+                account(
+                    account = Account(id = "10", name = "FilterUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-10",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 setting("disabled_extensions", setOf("offline", "podcast"))
                 configureDiscord(httpHandler = handler)
             },
@@ -954,8 +996,6 @@ class DiscordRpcExtensionTest {
             )
             assertTrue(disabledPicker.contentOnly)
             assertTrue(disabledPicker.excludeSelf)
-
-            extension.notifyAccountChanged(Account(id = "10", name = "FilterUser"))
 
             extension.playingChanged(sampleDetails(extensionId = "offline"), isPlaying = true)
             assertEquals(0, sessionPosts)
@@ -1069,9 +1109,15 @@ class DiscordRpcExtensionTest {
         createDiscordRpcExtension(nowMs = { fakeNowMs }).test(
             start = true,
             configure = {
-                credential("discord:20:access_token", "acc-20")
-                credential("discord:20:refresh_token", "ref-20")
-                credential("discord:20:expires_at_ms", "9999999999999")
+                account(
+                    account = Account(id = "20", name = "ClearUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-20",
+                        DiscordAuthManager.SECRET_REFRESH_TOKEN to "ref-20",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                    active = false,
+                )
                 configureDiscord(httpHandler = handler)
             },
         ) {
@@ -1079,7 +1125,7 @@ class DiscordRpcExtensionTest {
             extension.invokeSettingAction("clear_presence")
             assertEquals("Not signed in to Discord", messages.last().text)
 
-            extension.notifyAccountChanged(Account(id = "20", name = "ClearUser"))
+            accounts.select("20")
             extension.playingChanged(sampleDetails(), isPlaying = true)
             assertEquals(1, postCount)
 
@@ -1195,16 +1241,19 @@ class DiscordRpcExtensionTest {
         createDiscordRpcExtension(nowMs = { fakeNowMs }).test(
             start = true,
             configure = {
-                credential("discord:30:access_token", "acc-30")
-                credential("discord:30:expires_at_ms", "9999999999999")
+                account(
+                    account = Account(id = "30", name = "EdgeUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-30",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
                 setting("activity_name", "artist")
                 setting("use_music_url", true)
                 setting("selected_buttons", setOf("artist", "try_echo"))
                 configureDiscord(httpHandler = handler)
             },
         ) {
-            extension.notifyAccountChanged(Account(id = "30", name = "EdgeUser"))
-
             val albumWithCover = album("al-edge", "Fallback Album") {
                 cover = "https://cdn.example.com/album-fallback.jpg".toImageSource()
             }

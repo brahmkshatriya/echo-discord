@@ -50,6 +50,7 @@ internal class ImageUploader(
             is ImageSource.Bytes -> resolveBytesImage(source)
             is ImageSource.Uri,
             is ImageSource.Asset,
+            is ImageSource.Custom,
             is ImageSource.HexColor,
                 -> null
         }

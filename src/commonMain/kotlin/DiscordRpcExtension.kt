@@ -32,8 +32,7 @@ internal fun createDiscordRpcExtension(
 ): ExtensionDefinition = extension {
     val authManager = DiscordAuthManager(
         http = http,
-        credentials = credentials,
-        events = events,
+        accounts = accounts,
         log = log,
         nowMs = nowMs,
     )
@@ -142,8 +141,13 @@ internal fun createDiscordRpcExtension(
             title = "Clear Discord Presence",
             summary = "Remove the active Echo status from Discord immediately.",
         ) {
-            if (!authManager.isSignedIn) {
+            val activeAccount = authManager.currentAccount
+            if (activeAccount == null) {
                 this@extension.messages.show("Not signed in to Discord")
+                return@action
+            }
+            if (!authManager.isSignedIn) {
+                authManager.handleSessionExpired(activeAccount.id, forceReauth = true)
                 return@action
             }
             val cleared = rpcClient.clearSession()
@@ -153,7 +157,9 @@ internal fun createDiscordRpcExtension(
                 this@extension.messages.show("Discord Rich Presence cleared")
             } else {
                 dirty = true
-                this@extension.messages.show("Failed to clear Discord Rich Presence")
+                if (authManager.isSignedIn) {
+                    this@extension.messages.show("Failed to clear Discord Rich Presence")
+                }
             }
         }
 
@@ -188,7 +194,10 @@ internal fun createDiscordRpcExtension(
     }
 
     suspend fun syncPresence(details: TrackPlaybackDetails?, isPlaying: Boolean) {
-        if (!authManager.isSignedIn) return
+        if (!authManager.isSignedIn) {
+            authManager.requestReauthIfNeeded()
+            return
+        }
         if (details == null) {
             clearActivePresence()
             return
@@ -245,7 +254,7 @@ internal fun createDiscordRpcExtension(
             }
         }
 
-        onAccountChanged { account ->
+        onAccountChanged { account, secrets ->
             val previousId = authManager.currentAccount?.id
             if (previousId != account?.id) {
                 rpcClient.clearSession()
@@ -253,7 +262,7 @@ internal fun createDiscordRpcExtension(
                 dirty = false
                 lastSyncedAtMs = 0L
             }
-            authManager.onAccountChanged(account)
+            authManager.onAccountChanged(account, secrets)
             if (account != null && latestDetails != null) {
                 syncPresence(latestDetails, isPlaying = latestIsPlaying)
             }
