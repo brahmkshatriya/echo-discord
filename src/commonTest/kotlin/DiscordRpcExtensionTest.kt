@@ -6,6 +6,8 @@ import dev.brahmkshatriya.echo.models.AuthMethodSpec
 import dev.brahmkshatriya.echo.models.Capability
 import dev.brahmkshatriya.echo.models.EchoError
 import dev.brahmkshatriya.echo.models.EchoException
+import dev.brahmkshatriya.echo.models.EchoUiNode
+import dev.brahmkshatriya.echo.models.EchoUiSurfaceId
 import dev.brahmkshatriya.echo.models.FeedItem
 import dev.brahmkshatriya.echo.models.ImageSource
 import dev.brahmkshatriya.echo.models.PlatformKind
@@ -1321,5 +1323,133 @@ class DiscordRpcExtensionTest {
         assertNull(sanitizeDiscordUrl("https://example.com/\u007F"))
         assertNull(sanitizeDiscordUrl("ftp://example.com/a"))
         assertEquals("https://example.com/ok", sanitizeDiscordUrl("https://example.com/ok"))
+    }
+
+    @Test
+    fun customRpcButtonsSupportCustomLinksSanitizationOrderingAndLiveUpdates() = runTest(timeout = 30.seconds) {
+        val postedPayloads = mutableListOf<JsonObject>()
+
+        val handler: suspend (EchoTestHttpRequest) -> EchoTestHttpResponse = { req ->
+            when (req.url) {
+                DiscordRpcClient.HEADLESS_SESSIONS_URL -> {
+                    postedPayloads += json.decodeFromString<JsonObject>(req.bodyAsText())
+                    jsonResponse("""{"token":"hs-custom"}""")
+                }
+                DiscordRpcClient.HEADLESS_SESSIONS_DELETE_URL -> jsonResponse("""{}""", 204)
+                else -> jsonResponse("""{}""", 404)
+            }
+        }
+
+        discordrpc.test(
+            start = true,
+            configure = {
+                account(
+                    account = Account(id = "40", name = "CustomBtnUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-40",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
+                setting("selected_buttons", setOf("custom_1", "custom_2"))
+                setting("custom_button_1_label", "My Profile")
+                setting("custom_button_1_url", "https://example.com/profile")
+                setting("custom_button_2_label", "A very long custom button label that exceeds 32 chars")
+                setting("custom_button_2_url", "https://example.com/docs")
+                configureDiscord(httpHandler = handler)
+            },
+        ) {
+            val appearanceCategory = extension.settingsSchema
+                .filterIsInstance<SettingSchemaItem.Category>()
+                .first { it.key == "looks" }
+            assertIs<SettingSchemaItem.Custom>(
+                appearanceCategory.items.single { it.key == "rpc_buttons" },
+            )
+            assertTrue(
+                appearanceCategory.items.none { it.key.startsWith("custom_button_") },
+            )
+
+            fun collectTextFields(node: EchoUiNode): List<EchoUiNode.TextField> = when (node) {
+                is EchoUiNode.TextField -> listOf(node)
+                is EchoUiNode.Column -> node.children.flatMap(::collectTextFields)
+                is EchoUiNode.Row -> node.children.flatMap(::collectTextFields)
+                is EchoUiNode.FlowRow -> node.children.flatMap(::collectTextFields)
+                is EchoUiNode.Card -> node.children.flatMap(::collectTextFields)
+                else -> emptyList()
+            }
+
+            val surfaceId = EchoUiSurfaceId.setting("rpc_buttons")
+            val bothFields = collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root)
+            assertEquals(
+                listOf(
+                    "custom_button_1_label",
+                    "custom_button_1_url",
+                    "custom_button_2_label",
+                    "custom_button_2_url",
+                ),
+                bothFields.map { it.key },
+            )
+
+            // Toggling custom_1 and custom_2 off hides all input fields while keeping their saved values.
+            assertTrue(
+                extension.invokeUiAction(
+                    surfaceId = surfaceId,
+                    actionId = "toggle_custom_1",
+                    values = mapOf(
+                        "custom_button_1_label" to "My Profile",
+                        "custom_button_1_url" to "https://example.com/profile",
+                    ),
+                ).refresh,
+            )
+            assertEquals(
+                listOf("custom_button_2_label", "custom_button_2_url"),
+                collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).map { it.key },
+            )
+            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_custom_2")
+            assertTrue(collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).isEmpty())
+
+            // Re-enabling custom_1 and custom_2 restores the previously saved labels and URLs.
+            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_custom_1")
+            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_custom_2")
+            val restoredFields = collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).associateBy { it.key }
+            assertEquals("My Profile", restoredFields["custom_button_1_label"]?.value)
+            assertEquals("https://example.com/profile", restoredFields["custom_button_1_url"]?.value)
+            assertEquals("https://example.com/docs", restoredFields["custom_button_2_url"]?.value)
+
+            extension.playingChanged(sampleDetails(), isPlaying = true)
+
+            val initialButtons = postedPayloads.last()["activities"]!!.jsonArray.single()
+                .jsonObject["buttons"]!!.jsonArray
+            assertEquals(2, initialButtons.size)
+            assertEquals("My Profile", initialButtons[0].jsonObject["label"]!!.jsonPrimitive.content)
+            assertEquals("https://example.com/profile", initialButtons[0].jsonObject["url"]!!.jsonPrimitive.content)
+            val truncatedLabel = initialButtons[1].jsonObject["label"]!!.jsonPrimitive.content
+            assertEquals(32, truncatedLabel.length)
+            assertTrue(truncatedLabel.endsWith("…"))
+            assertEquals("https://example.com/docs", initialButtons[1].jsonObject["url"]!!.jsonPrimitive.content)
+
+            // Invalid custom URL skips that button instead of emitting a broken Discord button.
+            setSetting("custom_button_2_url", "javascript:alert(1)")
+            val oneButton = postedPayloads.last()["activities"]!!.jsonArray.single()
+                .jsonObject["buttons"]!!.jsonArray
+            assertEquals(1, oneButton.size)
+            assertEquals("My Profile", oneButton[0].jsonObject["label"]!!.jsonPrimitive.content)
+
+            // Blank label skips custom_1; with play + custom_1 + try_echo selected, valid custom_1 precedes try_echo.
+            setSetting("custom_button_1_label", "   ")
+            setSetting("selected_buttons", """["play","custom_1","try_echo"]""")
+            val fallbackButtons = postedPayloads.last()["activities"]!!.jsonArray.single()
+                .jsonObject["buttons"]!!.jsonArray
+            assertEquals(2, fallbackButtons.size)
+            assertEquals("Play on Echo", fallbackButtons[0].jsonObject["label"]!!.jsonPrimitive.content)
+            assertEquals("Try Echo", fallbackButtons[1].jsonObject["label"]!!.jsonPrimitive.content)
+
+            setSetting("custom_button_1_label", "Last.fm")
+            val reorderedButtons = postedPayloads.last()["activities"]!!.jsonArray.single()
+                .jsonObject["buttons"]!!.jsonArray
+            assertEquals(2, reorderedButtons.size)
+            assertEquals("Play on Echo", reorderedButtons[0].jsonObject["label"]!!.jsonPrimitive.content)
+            assertEquals("Last.fm", reorderedButtons[1].jsonObject["label"]!!.jsonPrimitive.content)
+            assertEquals("https://example.com/profile", reorderedButtons[1].jsonObject["url"]!!.jsonPrimitive.content)
+        }
     }
 }

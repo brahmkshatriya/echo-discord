@@ -12,6 +12,11 @@ import dev.brahmkshatriya.echo.models.Track
 import dev.brahmkshatriya.echo.models.TrackPlaybackDetails
 import kotlin.coroutines.cancellation.CancellationException
 
+internal data class CustomButtonConfig(
+    val label: String = "",
+    val url: String = "",
+)
+
 internal data class DiscordRpcPreferences(
     val activityType: ActivityType,
     val activityNameMode: String,
@@ -21,6 +26,8 @@ internal data class DiscordRpcPreferences(
     val useMusicUrl: Boolean,
     val pauseBehavior: String,
     val disabledExtensions: Set<String>,
+    val customButton1: CustomButtonConfig = CustomButtonConfig(),
+    val customButton2: CustomButtonConfig = CustomButtonConfig(),
 ) {
     fun normalizedDisabledIds(): Set<String> = disabledExtensions
         .map { it.trim().lowercase() }
@@ -211,6 +218,8 @@ internal class DiscordActivityBuilder(
         }
 
         "try_echo" -> makeButton("Try $APP_NAME", APP_URL)
+        "custom_1" -> makeButton(prefs.customButton1.label, prefs.customButton1.url)
+        "custom_2" -> makeButton(prefs.customButton2.label, prefs.customButton2.url)
         else -> null
     }
 
@@ -274,7 +283,7 @@ internal class DiscordActivityBuilder(
 
         private const val MAX_BUTTONS = 2
         private const val MAX_EXTENSION_NAME_CACHE_SIZE = 64
-        private val BUTTON_ORDER = listOf("play", "artist", "album", "try_echo")
+        private val BUTTON_ORDER = listOf("play", "artist", "album", "custom_1", "custom_2", "try_echo")
         private val EXTERNAL_URL_KEYS = listOf(
             "permalink_url",
             "share_url",
