@@ -112,107 +112,118 @@ internal fun createDiscordRpcExtension(
         lateinit var button1Url: SettingProperty<String>
         lateinit var button2Label: SettingProperty<String>
         lateinit var button2Url: SettingProperty<String>
-        custom(
+        page(
             key = "rpc_buttons",
             title = "RPC Buttons",
             summary = "Buttons attached to your Discord status (Discord displays at most 2).",
         ) {
-            val selected by state(
-                key = "selected_buttons",
-                default = defaultButtons,
-                encode = { Json.encodeToString(it) },
-                decode = { raw ->
-                    try {
-                        Json.decodeFromString<Set<String>>(raw)
-                    } catch (_: Throwable) {
-                        defaultButtons
-                    }
-                },
-            )
-            val label1 by state(key = "custom_button_1_label", default = "")
-            val url1 by state(key = "custom_button_1_url", default = "")
-            val label2 by state(key = "custom_button_2_label", default = "")
-            val url2 by state(key = "custom_button_2_url", default = "")
-            buttonsSetting = selected
-            button1Label = label1
-            button1Url = url1
-            button2Label = label2
-            button2Url = url2
+            custom(
+                key = "rpc_buttons_config",
+                title = "Active Buttons",
+                summary = "Toggle which buttons appear on Discord.",
+            ) {
+                val selected by state(
+                    key = "selected_buttons",
+                    default = defaultButtons,
+                    encode = { Json.encodeToString(it) },
+                    decode = { raw ->
+                        try {
+                            Json.decodeFromString<Set<String>>(raw)
+                        } catch (_: Throwable) {
+                            defaultButtons
+                        }
+                    },
+                )
+                val label1 by state(key = "custom_button_1_label", default = "")
+                val url1 by state(key = "custom_button_1_url", default = "")
+                val label2 by state(key = "custom_button_2_label", default = "")
+                val url2 by state(key = "custom_button_2_url", default = "")
+                buttonsSetting = selected
+                button1Label = label1
+                button1Url = url1
+                button2Label = label2
+                button2Url = url2
 
-            render {
-                val active = selected.value
-                val showCustom1 = "custom_1" in active
-                val showCustom2 = "custom_2" in active
-                column(spacingDp = 12) {
-                    flowRow(spacingDp = 8) {
+                render {
+                    val active = selected.value
+                    val showCustom1 = "custom_1" in active
+                    val showCustom2 = "custom_2" in active
+                    column(spacingDp = 8) {
                         for (option in buttonOptions) {
-                            chip(
-                                label = option.label,
-                                selected = option.value in active,
-                                actionId = "toggle_button",
-                                payload = option.value,
+                            card {
+                                column(spacingDp = 8) {
+                                    switchRow(
+                                        title = option.label,
+                                        subtitle = when (option.value) {
+                                            "play" -> "Opens the track on Echo or the music provider."
+                                            "artist" -> "Links to the track's primary artist."
+                                            "album" -> "Links to the track's album."
+                                            "custom_1", "custom_2" -> "Custom label and link."
+                                            "try_echo" -> "Links to Echo on GitHub."
+                                            else -> null
+                                        },
+                                        checked = option.value in active,
+                                        actionId = "toggle_${option.value}",
+                                    )
+                                    if (option.value == "custom_1" && showCustom1) {
+                                        divider()
+                                        textField(
+                                            key = "custom_button_1_label",
+                                            label = "Label",
+                                            value = label1.value,
+                                            hint = "e.g. Last.fm (max 32 chars)",
+                                        )
+                                        textField(
+                                            key = "custom_button_1_url",
+                                            label = "URL",
+                                            value = url1.value,
+                                            hint = "https://example.com",
+                                        )
+                                    }
+                                    if (option.value == "custom_2" && showCustom2) {
+                                        divider()
+                                        textField(
+                                            key = "custom_button_2_label",
+                                            label = "Label",
+                                            value = label2.value,
+                                            hint = "e.g. GitHub (max 32 chars)",
+                                        )
+                                        textField(
+                                            key = "custom_button_2_url",
+                                            label = "URL",
+                                            value = url2.value,
+                                            hint = "https://example.com",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (showCustom1 || showCustom2) {
+                            button(
+                                label = "Save",
+                                actionId = "save_custom_buttons",
+                                style = UiButtonStyle.Tonal,
+                                fillWidth = true,
                             )
                         }
                     }
-                    if (showCustom1) {
-                        card(title = "Custom Button 1") {
-                            column(spacingDp = 8) {
-                                textField(
-                                    key = "custom_button_1_label",
-                                    label = "Label",
-                                    value = label1.value,
-                                    hint = "e.g. Last.fm (max 32 chars)",
-                                )
-                                textField(
-                                    key = "custom_button_1_url",
-                                    label = "URL",
-                                    value = url1.value,
-                                    hint = "https://example.com",
-                                )
-                            }
-                        }
-                    }
-                    if (showCustom2) {
-                        card(title = "Custom Button 2") {
-                            column(spacingDp = 8) {
-                                textField(
-                                    key = "custom_button_2_label",
-                                    label = "Label",
-                                    value = label2.value,
-                                    hint = "e.g. GitHub (max 32 chars)",
-                                )
-                                textField(
-                                    key = "custom_button_2_url",
-                                    label = "URL",
-                                    value = url2.value,
-                                    hint = "https://example.com",
-                                )
-                            }
-                        }
-                    }
-                    if (showCustom1 || showCustom2) {
-                        button(
-                            label = "Save",
-                            actionId = "save_custom_buttons",
-                            style = UiButtonStyle.Tonal,
-                        )
-                    }
                 }
-            }
 
-            onAction { actionId, payload, values ->
-                values["custom_button_1_label"]?.let { if (it != label1.value) label1.set(it) }
-                values["custom_button_1_url"]?.let { if (it != url1.value) url1.set(it) }
-                values["custom_button_2_label"]?.let { if (it != label2.value) label2.set(it) }
-                values["custom_button_2_url"]?.let { if (it != url2.value) url2.set(it) }
-                if (actionId == "toggle_button" && payload != null) {
-                    val next = selected.value.toMutableSet()
-                    if (!next.add(payload)) {
-                        next.remove(payload)
+                onAction { actionId, _, values ->
+                    values["custom_button_1_label"]?.let { if (it != label1.value) label1.set(it) }
+                    values["custom_button_1_url"]?.let { if (it != url1.value) url1.set(it) }
+                    values["custom_button_2_label"]?.let { if (it != label2.value) label2.set(it) }
+                    values["custom_button_2_url"]?.let { if (it != url2.value) url2.set(it) }
+                    if (actionId.startsWith("toggle_")) {
+                        val buttonKey = actionId.removePrefix("toggle_")
+                        val next = selected.value.toMutableSet()
+                        if (!next.add(buttonKey)) {
+                            next.remove(buttonKey)
+                        }
+                        selected.set(next)
                     }
-                    selected.set(next)
+                    EchoUiActionResponse(refresh = true)
                 }
-                EchoUiActionResponse(refresh = true)
             }
         }
         DiscordAppearanceSettings(

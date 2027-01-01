@@ -1361,8 +1361,11 @@ class DiscordRpcExtensionTest {
             val appearanceCategory = extension.settingsSchema
                 .filterIsInstance<SettingSchemaItem.Category>()
                 .first { it.key == "looks" }
-            assertIs<SettingSchemaItem.Custom>(
+            val rpcButtonsPage = assertIs<SettingSchemaItem.Page>(
                 appearanceCategory.items.single { it.key == "rpc_buttons" },
+            )
+            assertIs<SettingSchemaItem.Custom>(
+                rpcButtonsPage.items.single { it.key == "rpc_buttons_config" },
             )
             assertTrue(
                 appearanceCategory.items.none { it.key.startsWith("custom_button_") },
@@ -1377,7 +1380,7 @@ class DiscordRpcExtensionTest {
                 else -> emptyList()
             }
 
-            val surfaceId = EchoUiSurfaceId.setting("rpc_buttons")
+            val surfaceId = EchoUiSurfaceId.setting("rpc_buttons_config")
             val bothFields = collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root)
             assertEquals(
                 listOf(
@@ -1393,8 +1396,7 @@ class DiscordRpcExtensionTest {
             assertTrue(
                 extension.invokeUiAction(
                     surfaceId = surfaceId,
-                    actionId = "toggle_button",
-                    payload = "custom_1",
+                    actionId = "toggle_custom_1",
                     values = mapOf(
                         "custom_button_1_label" to "My Profile",
                         "custom_button_1_url" to "https://example.com/profile",
@@ -1407,14 +1409,13 @@ class DiscordRpcExtensionTest {
             )
             extension.invokeUiAction(
                 surfaceId = surfaceId,
-                actionId = "toggle_button",
-                payload = "custom_2",
+                actionId = "toggle_custom_2",
             )
             assertTrue(collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).isEmpty())
 
             // Re-enabling custom_1 and custom_2 restores the previously saved labels and URLs.
-            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_button", payload = "custom_1")
-            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_button", payload = "custom_2")
+            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_custom_1")
+            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_custom_2")
             val restoredFields = collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).associateBy { it.key }
             assertEquals("My Profile", restoredFields["custom_button_1_label"]?.value)
             assertEquals("https://example.com/profile", restoredFields["custom_button_1_url"]?.value)
