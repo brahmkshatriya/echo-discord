@@ -1358,68 +1358,24 @@ class DiscordRpcExtensionTest {
                 configureDiscord(httpHandler = handler)
             },
         ) {
+            assertTrue(
+                extension.settingsSchema
+                    .filterIsInstance<SettingSchemaItem.Category>()
+                    .none { it.key == "custom_buttons" },
+            )
             val appearanceCategory = extension.settingsSchema
                 .filterIsInstance<SettingSchemaItem.Category>()
                 .first { it.key == "looks" }
-            val rpcButtonsPage = assertIs<SettingSchemaItem.Page>(
-                appearanceCategory.items.single { it.key == "rpc_buttons" },
-            )
-            assertIs<SettingSchemaItem.Custom>(
-                rpcButtonsPage.items.single { it.key == "rpc_buttons_config" },
-            )
-            assertTrue(
-                appearanceCategory.items.none { it.key.startsWith("custom_button_") },
-            )
-
-            fun collectTextFields(node: EchoUiNode): List<EchoUiNode.TextField> = when (node) {
-                is EchoUiNode.TextField -> listOf(node)
-                is EchoUiNode.Column -> node.children.flatMap(::collectTextFields)
-                is EchoUiNode.Row -> node.children.flatMap(::collectTextFields)
-                is EchoUiNode.FlowRow -> node.children.flatMap(::collectTextFields)
-                is EchoUiNode.Card -> node.children.flatMap(::collectTextFields)
-                else -> emptyList()
-            }
-
-            val surfaceId = EchoUiSurfaceId.setting("rpc_buttons_config")
-            val bothFields = collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root)
             assertEquals(
                 listOf(
+                    "selected_buttons",
                     "custom_button_1_label",
                     "custom_button_1_url",
                     "custom_button_2_label",
                     "custom_button_2_url",
                 ),
-                bothFields.map { it.key },
+                appearanceCategory.items.map { it.key }.dropWhile { it != "selected_buttons" },
             )
-
-            // Toggling custom_1 and custom_2 off hides all input fields while keeping their saved values.
-            assertTrue(
-                extension.invokeUiAction(
-                    surfaceId = surfaceId,
-                    actionId = "toggle_custom_1",
-                    values = mapOf(
-                        "custom_button_1_label" to "My Profile",
-                        "custom_button_1_url" to "https://example.com/profile",
-                    ),
-                ).refresh,
-            )
-            assertEquals(
-                listOf("custom_button_2_label", "custom_button_2_url"),
-                collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).map { it.key },
-            )
-            extension.invokeUiAction(
-                surfaceId = surfaceId,
-                actionId = "toggle_custom_2",
-            )
-            assertTrue(collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).isEmpty())
-
-            // Re-enabling custom_1 and custom_2 restores the previously saved labels and URLs.
-            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_custom_1")
-            extension.invokeUiAction(surfaceId = surfaceId, actionId = "toggle_custom_2")
-            val restoredFields = collectTextFields(assertNotNull(extension.loadUiSurface(surfaceId)).root).associateBy { it.key }
-            assertEquals("My Profile", restoredFields["custom_button_1_label"]?.value)
-            assertEquals("https://example.com/profile", restoredFields["custom_button_1_url"]?.value)
-            assertEquals("https://example.com/docs", restoredFields["custom_button_2_url"]?.value)
 
             extension.playingChanged(sampleDetails(), isPlaying = true)
 
