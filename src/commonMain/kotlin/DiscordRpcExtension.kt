@@ -144,9 +144,10 @@ internal fun createDiscordRpcExtension(
                 val showCustom1 = "custom_1" in active
                 val showCustom2 = "custom_2" in active
                 column(spacingDp = 8) {
-                    for (option in buttonOptions) {
-                        card {
-                            column(spacingDp = 8) {
+                    card {
+                        column(spacingDp = 0) {
+                            buttonOptions.forEachIndexed { index, option ->
+                                if (index > 0) divider()
                                 switchRow(
                                     title = option.label,
                                     subtitle = when (option.value) {
@@ -161,7 +162,6 @@ internal fun createDiscordRpcExtension(
                                     actionId = "toggle_${option.value}",
                                 )
                                 if (option.value == "custom_1" && showCustom1) {
-                                    divider()
                                     textField(
                                         key = "custom_button_1_label",
                                         label = "Label",
@@ -176,7 +176,6 @@ internal fun createDiscordRpcExtension(
                                     )
                                 }
                                 if (option.value == "custom_2" && showCustom2) {
-                                    divider()
                                     textField(
                                         key = "custom_button_2_label",
                                         label = "Label",
