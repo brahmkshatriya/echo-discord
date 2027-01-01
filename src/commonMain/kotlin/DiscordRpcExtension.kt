@@ -5,10 +5,13 @@ import dev.brahmkshatriya.echo.dsl.ExtensionDefinition
 import dev.brahmkshatriya.echo.dsl.SettingProperty
 import dev.brahmkshatriya.echo.dsl.extension
 import dev.brahmkshatriya.echo.models.ChoiceOption
+import dev.brahmkshatriya.echo.models.EchoUiActionResponse
 import dev.brahmkshatriya.echo.models.TrackPlaybackDetails
 import dev.brahmkshatriya.echo.models.TrackerScope
+import dev.brahmkshatriya.echo.models.UiButtonStyle
 import dev.brahmkshatriya.echo.models.WebProfile
 import kotlin.time.Clock
+import kotlinx.serialization.json.Json
 
 private class DiscordAppearanceSettings(
     val activityType: SettingProperty<String>,
@@ -95,48 +98,128 @@ internal fun createDiscordRpcExtension(
             default = true,
             summary = "Show small Echo play/pause badge on the artwork.",
         )
-        val buttonsSetting by multiChoice(
-            key = "selected_buttons",
+        val buttonOptions = listOf(
+            ChoiceOption("play", "Play on Echo"),
+            ChoiceOption("artist", "Song Artist"),
+            ChoiceOption("album", "Album"),
+            ChoiceOption("custom_1", "Custom Button 1"),
+            ChoiceOption("custom_2", "Custom Button 2"),
+            ChoiceOption("try_echo", "Try Echo"),
+        )
+        val defaultButtons = setOf("play", "try_echo")
+        lateinit var buttonsSetting: SettingProperty<Set<String>>
+        lateinit var button1Label: SettingProperty<String>
+        lateinit var button1Url: SettingProperty<String>
+        lateinit var button2Label: SettingProperty<String>
+        lateinit var button2Url: SettingProperty<String>
+        custom(
+            key = "rpc_buttons",
             title = "RPC Buttons",
-            options = listOf(
-                ChoiceOption("play", "Play on Echo"),
-                ChoiceOption("artist", "Song Artist"),
-                ChoiceOption("album", "Album"),
-                ChoiceOption("custom_1", "Custom Button 1"),
-                ChoiceOption("custom_2", "Custom Button 2"),
-                ChoiceOption("try_echo", "Try Echo"),
-            ),
-            default = setOf("play", "try_echo"),
             summary = "Buttons attached to your Discord status (Discord displays at most 2).",
-        )
-        val button1Label by text(
-            key = "custom_button_1_label",
-            title = "Button 1 Label",
-            default = "",
-            hint = "e.g. Last.fm",
-            summary = "Shown when Custom Button 1 is enabled (max 32 chars).",
-        )
-        val button1Url by text(
-            key = "custom_button_1_url",
-            title = "Button 1 URL",
-            default = "",
-            hint = "https://example.com",
-            summary = "http:// or https:// link for Custom Button 1.",
-        )
-        val button2Label by text(
-            key = "custom_button_2_label",
-            title = "Button 2 Label",
-            default = "",
-            hint = "e.g. GitHub",
-            summary = "Shown when Custom Button 2 is enabled (max 32 chars).",
-        )
-        val button2Url by text(
-            key = "custom_button_2_url",
-            title = "Button 2 URL",
-            default = "",
-            hint = "https://example.com",
-            summary = "http:// or https:// link for Custom Button 2.",
-        )
+        ) {
+            val selected by state(
+                key = "selected_buttons",
+                default = defaultButtons,
+                encode = { Json.encodeToString(it) },
+                decode = { raw ->
+                    try {
+                        Json.decodeFromString<Set<String>>(raw)
+                    } catch (_: Throwable) {
+                        defaultButtons
+                    }
+                },
+            )
+            val label1 by state(key = "custom_button_1_label", default = "")
+            val url1 by state(key = "custom_button_1_url", default = "")
+            val label2 by state(key = "custom_button_2_label", default = "")
+            val url2 by state(key = "custom_button_2_url", default = "")
+            buttonsSetting = selected
+            button1Label = label1
+            button1Url = url1
+            button2Label = label2
+            button2Url = url2
+
+            render {
+                val active = selected.value
+                val showCustom1 = "custom_1" in active
+                val showCustom2 = "custom_2" in active
+                column(spacingDp = 8) {
+                    for (option in buttonOptions) {
+                        card {
+                            column(spacingDp = 8) {
+                                switchRow(
+                                    title = option.label,
+                                    subtitle = when (option.value) {
+                                        "play" -> "Opens the track on Echo or the music provider."
+                                        "artist" -> "Links to the track's primary artist."
+                                        "album" -> "Links to the track's album."
+                                        "custom_1", "custom_2" -> "Custom label and link."
+                                        "try_echo" -> "Links to Echo on GitHub."
+                                        else -> null
+                                    },
+                                    checked = option.value in active,
+                                    actionId = "toggle_${option.value}",
+                                )
+                                if (option.value == "custom_1" && showCustom1) {
+                                    divider()
+                                    textField(
+                                        key = "custom_button_1_label",
+                                        label = "Label",
+                                        value = label1.value,
+                                        hint = "e.g. Last.fm (max 32 chars)",
+                                    )
+                                    textField(
+                                        key = "custom_button_1_url",
+                                        label = "URL",
+                                        value = url1.value,
+                                        hint = "https://example.com",
+                                    )
+                                }
+                                if (option.value == "custom_2" && showCustom2) {
+                                    divider()
+                                    textField(
+                                        key = "custom_button_2_label",
+                                        label = "Label",
+                                        value = label2.value,
+                                        hint = "e.g. GitHub (max 32 chars)",
+                                    )
+                                    textField(
+                                        key = "custom_button_2_url",
+                                        label = "URL",
+                                        value = url2.value,
+                                        hint = "https://example.com",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (showCustom1 || showCustom2) {
+                        button(
+                            label = "Save",
+                            actionId = "save_custom_buttons",
+                            style = UiButtonStyle.Tonal,
+                            fillWidth = true,
+                        )
+                    }
+                }
+            }
+
+            onAction { actionId, _, values ->
+                values["custom_button_1_label"]?.let { if (it != label1.value) label1.set(it) }
+                values["custom_button_1_url"]?.let { if (it != url1.value) url1.set(it) }
+                values["custom_button_2_label"]?.let { if (it != label2.value) label2.set(it) }
+                values["custom_button_2_url"]?.let { if (it != url2.value) url2.set(it) }
+                if (actionId.startsWith("toggle_")) {
+                    val buttonKey = actionId.removePrefix("toggle_")
+                    val next = selected.value.toMutableSet()
+                    if (!next.add(buttonKey)) {
+                        next.remove(buttonKey)
+                    }
+                    selected.set(next)
+                }
+                EchoUiActionResponse(refresh = true)
+            }
+        }
         DiscordAppearanceSettings(
             activityType = typeSetting,
             activityName = nameSetting,
