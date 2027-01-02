@@ -1,8 +1,10 @@
 package dev.brahmkshatriya.echo.extension.discord
 
 import dev.brahmkshatriya.echo.dsl.EchoExtensions
+import dev.brahmkshatriya.echo.dsl.RemoteExtension
 import dev.brahmkshatriya.echo.models.Album
 import dev.brahmkshatriya.echo.models.Artist
+import dev.brahmkshatriya.echo.models.Capability
 import dev.brahmkshatriya.echo.models.MediaItem
 import dev.brahmkshatriya.echo.models.PlatformKind
 import dev.brahmkshatriya.echo.models.PlaybackContext
@@ -33,19 +35,28 @@ internal class DiscordActivityBuilder(
     private val extensions: EchoExtensions,
     private val imageUploader: ImageUploader,
 ) {
+    private data class TargetUrl(
+        val url: String?,
+        val isExternal: Boolean,
+    )
+
     private val extensionNameCache = linkedMapOf<String, String>()
+    private val shareUrlCache = linkedMapOf<String, String>()
+
+    private suspend fun resolveRemoteExtension(extensionId: String): RemoteExtension? = try {
+        extensions.get(extensionId)?.also { remote ->
+            remote.info.name.trim().takeIf { it.isNotEmpty() }?.let { cacheExtensionName(extensionId, it) }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
 
     suspend fun resolveExtensionName(extensionId: String): String {
         extensionNameCache[extensionId]?.let { return it }
-        val resolved = try {
-            extensions.get(extensionId)?.info?.name?.trim()?.takeIf { it.isNotEmpty() }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
-        }
+        val resolved = resolveRemoteExtension(extensionId)?.info?.name?.trim()?.takeIf { it.isNotEmpty() }
         if (resolved != null) {
-            cacheExtensionName(extensionId, resolved)
             return resolved
         }
         return extensionId
@@ -57,6 +68,15 @@ internal class DiscordActivityBuilder(
         while (extensionNameCache.size > MAX_EXTENSION_NAME_CACHE_SIZE) {
             val oldest = extensionNameCache.entries.firstOrNull()?.key ?: break
             extensionNameCache.remove(oldest)
+        }
+    }
+
+    private fun cacheShareUrl(key: String, url: String) {
+        shareUrlCache.remove(key)
+        shareUrlCache[key] = url
+        while (shareUrlCache.size > MAX_SHARE_URL_CACHE_SIZE) {
+            val oldest = shareUrlCache.entries.firstOrNull()?.key ?: break
+            shareUrlCache.remove(oldest)
         }
     }
 
@@ -80,13 +100,14 @@ internal class DiscordActivityBuilder(
             .filter { it.isNotEmpty() }
             .joinToString(", ")
 
+        val remote = if (prefs.useMusicUrl) resolveRemoteExtension(details.extensionId) else null
         val activityName = resolveActivityName(details, prefs.activityNameMode)
-        val trackUrl = resolveTargetUrl(details.extensionId, track, prefs.useMusicUrl)
+        val trackUrl = resolveTargetUrl(details.extensionId, remote, track, prefs.useMusicUrl)
         val firstArtist = track.artists.firstOrNull { it.name.isNotBlank() }
         val artistUrl =
-            firstArtist?.let { resolveTargetUrl(details.extensionId, it, prefs.useMusicUrl) }
+            firstArtist?.let { resolveTargetUrl(details.extensionId, remote, it, prefs.useMusicUrl) }
         val albumUrl =
-            track.album?.let { resolveTargetUrl(details.extensionId, it, prefs.useMusicUrl) }
+            track.album?.let { resolveTargetUrl(details.extensionId, remote, it, prefs.useMusicUrl) }
 
         val albumCover = track.album?.cover
         val largeImage = imageUploader.resolveCoverUrl(track.cover)
@@ -107,7 +128,7 @@ internal class DiscordActivityBuilder(
         }
 
         val timestamps = buildTimestamps(details, isPlaying, nowMs)
-        val buttons = buildButtons(details, prefs, trackUrl, artistUrl, albumUrl)
+        val buttons = buildButtons(details, prefs, trackUrl, artistUrl?.url, albumUrl?.url)
 
         return DiscordActivity(
             applicationId = APP_ID,
@@ -116,15 +137,15 @@ internal class DiscordActivityBuilder(
             type = prefs.activityType.value,
             statusDisplayType = mapStatusDisplayType(prefs.statusDisplayType),
             details = sanitizeDiscordText(track.title),
-            detailsUrl = trackUrl,
+            detailsUrl = trackUrl.url,
             state = sanitizeDiscordText(artistsText.ifBlank {
                 track.album?.title ?: "Unknown Artist"
             }),
-            stateUrl = artistUrl,
+            stateUrl = artistUrl?.url,
             assets = DiscordActivity.Assets(
                 largeImage = largeImage,
                 largeText = largeText,
-                largeUrl = albumUrl ?: trackUrl,
+                largeUrl = albumUrl?.url ?: trackUrl.url,
                 smallImage = smallImage,
                 smallText = smallText,
                 smallUrl = if (prefs.showEchoIcon) APP_URL else null,
@@ -167,14 +188,14 @@ internal class DiscordActivityBuilder(
     private fun buildButtons(
         details: TrackPlaybackDetails,
         prefs: DiscordRpcPreferences,
-        trackUrl: String?,
+        trackUrl: TargetUrl,
         artistUrl: String?,
         albumUrl: String?,
     ): List<DiscordActivity.Button> {
         val result = mutableListOf<DiscordActivity.Button>()
         for (buttonKey in BUTTON_ORDER) {
             if (buttonKey !in prefs.selectedButtons) continue
-            val button = createButton(buttonKey, details, prefs, trackUrl, artistUrl, albumUrl)
+            val button = createButton(buttonKey, details, trackUrl, artistUrl, albumUrl)
             if (button != null) {
                 result += button
                 if (result.size >= MAX_BUTTONS) break
@@ -186,15 +207,13 @@ internal class DiscordActivityBuilder(
     private fun createButton(
         key: String,
         details: TrackPlaybackDetails,
-        prefs: DiscordRpcPreferences,
-        trackUrl: String?,
+        trackUrl: TargetUrl,
         artistUrl: String?,
         albumUrl: String?,
     ): DiscordActivity.Button? = when (key) {
         "play" -> {
-            val url = trackUrl ?: return null
-            val external = prefs.useMusicUrl && extractExternalUrl(details.track.extras) != null
-            val label = if (external) "Listen" else "Play on $APP_NAME"
+            val url = trackUrl.url ?: return null
+            val label = if (trackUrl.isExternal) "Listen" else "Play on $APP_NAME"
             makeButton(label, url)
         }
 
@@ -220,36 +239,57 @@ internal class DiscordActivityBuilder(
         return DiscordActivity.Button(label = cleanLabel, url = cleanUrl)
     }
 
-    private fun resolveTargetUrl(
+    private suspend fun resolveTargetUrl(
         extensionId: String,
+        remote: RemoteExtension?,
         item: MediaItem,
-        useMusicUrl: Boolean
-    ): String? {
+        useMusicUrl: Boolean,
+    ): TargetUrl {
         if (useMusicUrl) {
-            extractExternalUrl(item.extras)?.let { return it }
+            resolveShareUrl(extensionId, remote, item)?.let {
+                return TargetUrl(url = it, isExternal = true)
+            }
         }
-        return sanitizeDiscordUrl(buildEchoShareUrl(extensionId, item))
+        return TargetUrl(
+            url = sanitizeDiscordUrl(buildEchoShareUrl(extensionId, item)),
+            isExternal = false,
+        )
+    }
+
+    private suspend fun resolveShareUrl(
+        extensionId: String,
+        remote: RemoteExtension?,
+        item: MediaItem,
+    ): String? {
+        val cacheKey = "$extensionId:${mediaTypeKey(item)}:${item.id}"
+        shareUrlCache[cacheKey]?.let { return it }
+        if (remote == null || Capability.Share !in remote.capabilities) return null
+        val resolved = try {
+            sanitizeDiscordUrl(remote.shareUrl(item))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (resolved != null) {
+            cacheShareUrl(cacheKey, resolved)
+        }
+        return resolved
+    }
+
+    private fun mediaTypeKey(item: MediaItem): String = when (item) {
+        is Track -> "track"
+        is Album -> "album"
+        is Artist -> "artist"
+        is Playlist -> "playlist"
+        is Radio -> "radio"
     }
 
     private fun buildEchoShareUrl(extensionId: String, item: MediaItem): String {
-        val type = when (item) {
-            is Track -> "track"
-            is Album -> "album"
-            is Artist -> "artist"
-            is Playlist -> "playlist"
-            is Radio -> "radio"
-        }
+        val type = mediaTypeKey(item)
         val safeExt = PkceUtils.encodeQueryComponent(extensionId)
         val safeId = PkceUtils.encodeQueryComponent(item.id)
         return "https://echo.brahmkshatriya.dev/share/$safeExt/$type/$safeId"
-    }
-
-    private fun extractExternalUrl(extras: Map<String, String>): String? {
-        for (key in EXTERNAL_URL_KEYS) {
-            val candidate = sanitizeDiscordUrl(extras[key])
-            if (candidate != null) return candidate
-        }
-        return null
     }
 
     private fun extractContextTitle(context: PlaybackContext?): String? = when (context) {
@@ -274,16 +314,8 @@ internal class DiscordActivityBuilder(
 
         private const val MAX_BUTTONS = 2
         private const val MAX_EXTENSION_NAME_CACHE_SIZE = 64
+        private const val MAX_SHARE_URL_CACHE_SIZE = 128
         private val BUTTON_ORDER = listOf("play", "artist", "album", "try_echo")
-        private val EXTERNAL_URL_KEYS = listOf(
-            "permalink_url",
-            "share_url",
-            "shareUrl",
-            "web_url",
-            "webUrl",
-            "url",
-            "link",
-        )
     }
 }
 

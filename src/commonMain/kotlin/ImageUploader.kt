@@ -1,6 +1,9 @@
 package dev.brahmkshatriya.echo.extension.discord
 
+import dev.brahmkshatriya.echo.dsl.EchoImageProcessor
 import dev.brahmkshatriya.echo.dsl.EchoLogger
+import dev.brahmkshatriya.echo.dsl.UnsupportedEchoImageProcessor
+import dev.brahmkshatriya.echo.models.ImageFormat
 import dev.brahmkshatriya.echo.models.ImageSource
 import dev.brahmkshatriya.echo.models.Track
 import io.ktor.client.HttpClient
@@ -21,6 +24,7 @@ import kotlinx.serialization.json.Json
 
 internal class ImageUploader(
     private val http: HttpClient,
+    private val imageProcessor: EchoImageProcessor = UnsupportedEchoImageProcessor,
     private val log: EchoLogger,
     private val nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
@@ -87,8 +91,8 @@ internal class ImageUploader(
     ): Pair<ByteArray, String>? {
         return try {
             val response = http.get(url) {
-                for (entry in headers.entries) {
-                    header(entry.key, entry.value)
+                for ((key, value) in headers) {
+                    header(key, value)
                 }
             }
             if (!response.status.isSuccess()) {
@@ -107,12 +111,17 @@ internal class ImageUploader(
         }
     }
 
+    private class PreparedUpload(
+        val bytes: ByteArray,
+        val mimeType: String,
+    )
+
     suspend fun uploadToTmpFiles(bytes: ByteArray, mimeType: String = DEFAULT_MIME_TYPE): String? {
         if (bytes.isEmpty()) return null
-        val cleanMime = sanitizeMimeType(mimeType)
-        val boundary = "----EchoDiscordBoundary${PkceUtils.sha256Hex(bytes).take(16)}"
-        val ext = extensionForMime(cleanMime)
-        val payload = buildMultipartBody(boundary, "cover.$ext", cleanMime, bytes)
+        val prepared = prepareUploadImage(bytes, mimeType)
+        val boundary = "----EchoDiscordBoundary${PkceUtils.sha256Hex(prepared.bytes).take(16)}"
+        val ext = extensionForMime(prepared.mimeType)
+        val payload = buildMultipartBody(boundary, "cover.$ext", prepared.mimeType, prepared.bytes)
         val contentType = ContentType.MultiPart.FormData.withParameter("boundary", boundary)
 
         return try {
@@ -132,6 +141,27 @@ internal class ImageUploader(
             log.warn("tmpfiles.org upload error: ${t.message}")
             null
         }
+    }
+
+    private suspend fun prepareUploadImage(bytes: ByteArray, mimeType: String): PreparedUpload {
+        val cleanMime = sanitizeMimeType(mimeType)
+        val reencoded = try {
+            imageProcessor.reencode(
+                bytes = bytes,
+                format = ImageFormat.Jpeg,
+                quality = COVER_JPEG_QUALITY,
+                maxHeight = COVER_MAX_HEIGHT_PX,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            log.debug("Cover image re-encode skipped: ${t.message}")
+            null
+        }
+        if (reencoded != null && reencoded.bytes.isNotEmpty()) {
+            return PreparedUpload(reencoded.bytes, sanitizeMimeType(reencoded.mimeType))
+        }
+        return PreparedUpload(bytes, cleanMime)
     }
 
     private suspend fun resolveTmpFilesDirectUrl(pageUrl: String?): String? {
@@ -214,6 +244,8 @@ internal class ImageUploader(
         const val PAUSE_IMG = "https://files.catbox.moe/0oe0zn.png"
         const val EMPTY_IMG = "https://files.catbox.moe/guplqo.png"
         const val TMPFILES_UPLOAD_URL = "https://tmpfiles.org/api/v1/upload"
+        const val COVER_MAX_HEIGHT_PX = 256
+        const val COVER_JPEG_QUALITY = 80
 
         private const val DEFAULT_MIME_TYPE = "image/png"
         private const val TMPFILES_CACHE_TTL_MS = 45L * 60L * 1_000L

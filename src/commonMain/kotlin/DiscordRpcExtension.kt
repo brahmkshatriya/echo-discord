@@ -36,7 +36,12 @@ internal fun createDiscordRpcExtension(
         log = log,
         nowMs = nowMs,
     )
-    val imageUploader = ImageUploader(http = http, log = log, nowMs = nowMs)
+    val imageUploader = ImageUploader(
+        http = http,
+        imageProcessor = imageProcessor,
+        log = log,
+        nowMs = nowMs,
+    )
     val activityBuilder = DiscordActivityBuilder(
         platformKind = info.platform,
         extensions = extensions,

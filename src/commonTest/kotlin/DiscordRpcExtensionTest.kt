@@ -2,12 +2,18 @@ package dev.brahmkshatriya.echo.extension.discord
 
 import dev.brahmkshatriya.echo.dsl.extension
 import dev.brahmkshatriya.echo.models.Account
+import dev.brahmkshatriya.echo.models.Album
+import dev.brahmkshatriya.echo.models.Artist
 import dev.brahmkshatriya.echo.models.AuthMethodSpec
 import dev.brahmkshatriya.echo.models.Capability
 import dev.brahmkshatriya.echo.models.EchoError
 import dev.brahmkshatriya.echo.models.EchoException
+import dev.brahmkshatriya.echo.models.EncodedImage
 import dev.brahmkshatriya.echo.models.FeedItem
+import dev.brahmkshatriya.echo.models.ImageEncodeOptions
+import dev.brahmkshatriya.echo.models.ImageFormat
 import dev.brahmkshatriya.echo.models.ImageSource
+import dev.brahmkshatriya.echo.models.asException
 import dev.brahmkshatriya.echo.models.PlatformKind
 import dev.brahmkshatriya.echo.models.PlaybackContext
 import dev.brahmkshatriya.echo.models.SettingSchemaItem
@@ -52,6 +58,24 @@ class DiscordRpcExtensionTest {
                 page { _, _ -> emptyList<FeedItem>().toFeedPage() }
             }
         }
+        actions {
+            share { item ->
+                when (item) {
+                    is Track -> "https://soundcloud.com/nova/${item.id}"
+                    is Album -> "https://soundcloud.com/nova/sets/${item.id}"
+                    is Artist -> "https://soundcloud.com/${item.id}"
+                    else -> "https://soundcloud.com/${item.id}"
+                }
+            }
+        }
+    }
+
+    private val unshareableSibling = extension {
+        home {
+            feed {
+                page { _, _ -> emptyList<FeedItem>().toFeedPage() }
+            }
+        }
     }
 
     private fun EchoTestConfig.configureDiscord(
@@ -69,36 +93,30 @@ class DiscordRpcExtensionTest {
             extensions()
         }
         siblingExtension(id = "soundcloud", definition = dummySibling, name = "SoundCloud")
+        siblingExtension(id = "local_only", definition = unshareableSibling, name = "Local Only")
         http(httpHandler)
     }
 
     private fun sampleDetails(
         extensionId: String = "soundcloud",
-        trackId: String = "tr-1",
+        trackId: String = "midnight",
         trackTitle: String = "Midnight",
         cover: ImageSource? = "https://cdn.example.com/cover.jpg".toImageSource(),
         albumCover: ImageSource? = null,
         positionMs: Long = 15_000L,
         durationMs: Long? = 210_000L,
         trackDurationMs: Long? = durationMs,
-        permalinkUrl: String? = "https://soundcloud.com/nova/midnight",
         trackType: Track.Type = Track.Type.Song,
     ): TrackPlaybackDetails {
-        val sampleAlbum = album("al-1", "Night Drive") {
+        val sampleAlbum = album("night-drive", "Night Drive") {
             this.cover = albumCover
-            extra("permalink_url", "https://soundcloud.com/nova/sets/night-drive")
         }
         val sampleTrack = track(trackId, trackTitle) {
             type = trackType
-            artist("ar-1", "Nova") {
-                extra("permalink_url", "https://soundcloud.com/nova")
-            }
+            artist("nova", "Nova")
             album = sampleAlbum
             this.cover = cover
             this.durationMs = trackDurationMs
-            if (permalinkUrl != null) {
-                extra("permalink_url", permalinkUrl)
-            }
         }
         return TrackPlaybackDetails(
             extensionId = extensionId,
@@ -1258,12 +1276,8 @@ class DiscordRpcExtensionTest {
                 cover = "https://cdn.example.com/album-fallback.jpg".toImageSource()
             }
             val edgeTrack = track("tr-edge", "Edge Song") {
-                artist("ar-blank", "   ") {
-                    extra("permalink_url", "https://example.com/blank-artist")
-                }
-                artist("ar-real", "Real Artist") {
-                    extra("permalink_url", "https://example.com/real-artist")
-                }
+                artist("ar-blank", "   ")
+                artist("ar-real", "Real Artist")
                 album = albumWithCover
                 cover = ImageSource.Uri("content://local/unresolvable")
                 durationMs = 180_000L
@@ -1282,7 +1296,7 @@ class DiscordRpcExtensionTest {
             val activity = postedPayloads[0]["activities"]!!.jsonArray.single().jsonObject
             assertEquals("Real Artist", activity["name"]!!.jsonPrimitive.content)
             assertEquals("Real Artist", activity["state"]!!.jsonPrimitive.content)
-            assertEquals("https://example.com/real-artist", activity["state_url"]!!.jsonPrimitive.content)
+            assertEquals("https://soundcloud.com/ar-real", activity["state_url"]!!.jsonPrimitive.content)
 
             val assets = activity["assets"]!!.jsonObject
             assertEquals("https://cdn.example.com/album-fallback.jpg", assets["large_image"]!!.jsonPrimitive.content)
@@ -1296,7 +1310,93 @@ class DiscordRpcExtensionTest {
 
             val buttons = activity["buttons"]!!.jsonArray
             assertEquals("Real Artist", buttons[0].jsonObject["label"]!!.jsonPrimitive.content)
-            assertEquals("https://example.com/real-artist", buttons[0].jsonObject["url"]!!.jsonPrimitive.content)
+            assertEquals("https://soundcloud.com/ar-real", buttons[0].jsonObject["url"]!!.jsonPrimitive.content)
+        }
+    }
+
+    private fun countingShareSibling(onShare: () -> Unit) = extension {
+        home {
+            feed {
+                page { _, _ -> emptyList<FeedItem>().toFeedPage() }
+            }
+        }
+        actions {
+            share { item ->
+                onShare()
+                when (item) {
+                    is Track -> "https://music.youtube.com/watch?v=${item.id}"
+                    is Album -> "https://music.youtube.com/browse/${item.id}"
+                    is Artist -> "https://music.youtube.com/channel/${item.id}"
+                    else -> "https://music.youtube.com/"
+                }
+            }
+        }
+    }
+
+    @Test
+    fun useMusicUrlFallsBackToEchoShareLinkWhenExtensionHasNoShareCapabilityAndCachesResolvedUrls() = runTest(timeout = 30.seconds) {
+        var shareCallCount = 0
+        val countingSibling = countingShareSibling { shareCallCount++ }
+        val postedPayloads = mutableListOf<JsonObject>()
+        val handler: suspend (EchoTestHttpRequest) -> EchoTestHttpResponse = { req ->
+            when (req.url) {
+                DiscordRpcClient.HEADLESS_SESSIONS_URL -> {
+                    postedPayloads += json.parseToJsonElement(req.bodyAsText()).jsonObject
+                    jsonResponse("""{"token":"hs-share-${postedPayloads.size}"}""")
+                }
+                else -> jsonResponse("""{}""", 404)
+            }
+        }
+
+        discordrpc.test(
+            start = true,
+            configure = {
+                account(
+                    account = Account(id = "31", name = "ShareUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-31",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
+                setting("use_music_url", true)
+                configureDiscord(httpHandler = handler)
+                siblingExtension(id = "ytm", definition = countingSibling, name = "YouTube Music")
+            },
+        ) {
+            val ytmDetails = sampleDetails(extensionId = "ytm", trackId = "dQw4w9WgXcQ")
+            extension.playingChanged(ytmDetails, isPlaying = true)
+            extension.playingChanged(ytmDetails, isPlaying = false)
+
+            assertEquals(3, shareCallCount)
+            val ytmActivity = postedPayloads[0]["activities"]!!.jsonArray.single().jsonObject
+            assertEquals(
+                "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+                ytmActivity["details_url"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "https://music.youtube.com/channel/nova",
+                ytmActivity["state_url"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "https://music.youtube.com/browse/night-drive",
+                ytmActivity["assets"]!!.jsonObject["large_url"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "Listen",
+                ytmActivity["buttons"]!!.jsonArray[0].jsonObject["label"]!!.jsonPrimitive.content,
+            )
+
+            val fallbackDetails = sampleDetails(extensionId = "local_only", trackId = "file-1")
+            extension.playingChanged(fallbackDetails, isPlaying = true)
+            val fallbackActivity = postedPayloads[2]["activities"]!!.jsonArray.single().jsonObject
+            assertEquals(
+                "https://echo.brahmkshatriya.dev/share/local_only/track/file-1",
+                fallbackActivity["details_url"]!!.jsonPrimitive.content,
+            )
+            assertEquals(
+                "Play on Echo",
+                fallbackActivity["buttons"]!!.jsonArray[0].jsonObject["label"]!!.jsonPrimitive.content,
+            )
         }
     }
 
@@ -1321,5 +1421,99 @@ class DiscordRpcExtensionTest {
         assertNull(sanitizeDiscordUrl("https://example.com/\u007F"))
         assertNull(sanitizeDiscordUrl("ftp://example.com/a"))
         assertEquals("https://example.com/ok", sanitizeDiscordUrl("https://example.com/ok"))
+    }
+
+    @Test
+    fun reencodesCoversTo256pxJpegBeforeTmpFilesUploadAndFallsBackOnError() = runTest(timeout = 30.seconds) {
+        val observedOptions = mutableListOf<ImageEncodeOptions>()
+        val uploadedBodies = mutableListOf<String>()
+        var failReencode = false
+        var uploadCounter = 0
+
+        val handler: suspend (EchoTestHttpRequest) -> EchoTestHttpResponse = { req ->
+            when (req.url) {
+                ImageUploader.TMPFILES_UPLOAD_URL -> {
+                    uploadCounter++
+                    uploadedBodies += req.bodyAsText()
+                    jsonResponse("""{"status":"success","data":{"url":"https://tmpfiles.org/50$uploadCounter/cover.jpg"}}""")
+                }
+                "https://protected.example/art.png" -> {
+                    bytesResponse("RAW-PNG-BYTES".encodeToByteArray(), contentType = "image/png")
+                }
+                DiscordRpcClient.HEADLESS_SESSIONS_URL -> jsonResponse("""{"token":"hs-reencode"}""")
+                DiscordRpcClient.HEADLESS_SESSIONS_DELETE_URL -> jsonResponse("""{}""", 204)
+                else -> jsonResponse("""{}""", 404)
+            }
+        }
+
+        discordrpc.test(
+            start = true,
+            configure = {
+                account(
+                    account = Account(id = "44", name = "ReencodeUser"),
+                    secrets = mapOf(
+                        DiscordAuthManager.SECRET_ACCESS_TOKEN to "acc-44",
+                        DiscordAuthManager.SECRET_EXPIRES_AT_MS to "9999999999999",
+                    ),
+                )
+                imageProcessor { _, options ->
+                    observedOptions += options
+                    if (failReencode) {
+                        throw EchoError.Custom("invalid-image", "corrupt cover").asException()
+                    }
+                    EncodedImage(
+                        bytes = "SMALL-JPEG".encodeToByteArray(),
+                        mimeType = ImageFormat.Jpeg.mimeType,
+                        width = 256,
+                        height = 256,
+                    )
+                }
+                configureDiscord(httpHandler = handler)
+            },
+        ) {
+            val localPng = ImageSource.Bytes("HUGE-PNG-DATA".encodeToByteArray(), mimeType = "image/png")
+            extension.playingChanged(sampleDetails(cover = localPng), isPlaying = true)
+            // Repeat update hits the uploader cache without re-encoding or re-uploading.
+            extension.playingChanged(sampleDetails(cover = localPng), isPlaying = false)
+
+            assertEquals(1, observedOptions.size)
+            assertEquals(ImageFormat.Jpeg, observedOptions[0].format)
+            assertEquals(ImageUploader.COVER_MAX_HEIGHT_PX, observedOptions[0].maxHeight)
+            assertNull(observedOptions[0].maxWidth)
+            assertEquals(ImageUploader.COVER_JPEG_QUALITY, observedOptions[0].quality)
+            assertEquals(1, uploadedBodies.size)
+            assertTrue(uploadedBodies[0].contains("filename=\"cover.jpg\""))
+            assertTrue(uploadedBodies[0].contains("Content-Type: image/jpeg\r\n\r\n"))
+            assertTrue(uploadedBodies[0].contains("SMALL-JPEG"))
+
+            // Header-protected URL cover also gets downloaded, resized to 256px JPEG, and uploaded.
+            val protectedCover = ImageSource.Url(
+                url = "https://protected.example/art.png",
+                headers = mapOf("Authorization" to "Bearer secret"),
+            )
+            extension.playingChanged(sampleDetails(cover = protectedCover), isPlaying = true)
+            assertEquals(2, observedOptions.size)
+            assertEquals(2, uploadedBodies.size)
+            assertTrue(uploadedBodies[1].contains("filename=\"cover.jpg\""))
+            assertTrue(uploadedBodies[1].contains("SMALL-JPEG"))
+
+            // Public HTTP URL cover bypasses both download and re-encoding.
+            extension.playingChanged(
+                sampleDetails(cover = "https://cdn.example.com/public.png".toImageSource()),
+                isPlaying = true,
+            )
+            assertEquals(2, observedOptions.size)
+            assertEquals(2, uploadedBodies.size)
+
+            // If host re-encoding fails, fall back cleanly to uploading original bytes.
+            failReencode = true
+            val fallbackCover = ImageSource.Bytes("FALLBACK-PNG".encodeToByteArray(), mimeType = "image/png")
+            extension.playingChanged(sampleDetails(cover = fallbackCover), isPlaying = true)
+            assertEquals(3, observedOptions.size)
+            assertEquals(3, uploadedBodies.size)
+            assertTrue(uploadedBodies[2].contains("filename=\"cover.png\""))
+            assertTrue(uploadedBodies[2].contains("Content-Type: image/png\r\n\r\n"))
+            assertTrue(uploadedBodies[2].contains("FALLBACK-PNG"))
+        }
     }
 }
